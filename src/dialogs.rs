@@ -471,7 +471,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             22,
             284.0,
             "启动时自动接入候选窗口",
-            "打开或自启时接入已有微信、QQ、飞书/润工作、钉钉",
+            "打开或自启时接入已有微信、QQ、飞书系、钉钉",
             st.snap.auto_attach,
         ),
         (
@@ -942,7 +942,7 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
 
     if st.rows.is_empty() {
         st.canvas.text(
-            "未发现微信、QQ、飞书/润工作或钉钉窗口，点下方「刷新列表」或「添加账号」。",
+            "未发现微信、QQ、飞书系或钉钉窗口，点下方「刷新列表」或「添加账号」。",
             [24.0, 180.0, cw - 48.0, 28.0],
             F_SUB_C,
             p.minor,
@@ -953,7 +953,8 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
             if y + 60.0 < 88.0 || y > 334.0 {
                 continue;
             }
-            st.canvas.draw_platform_badge(24.0, y + 15.0, 28.0, row.kind);
+            st.canvas
+                .draw_platform_badge(24.0, y + 15.0, 28.0, row.kind, row.label);
             let text_w = if row.embedded { 244.0 } else { 180.0 };
             st.canvas.text(&row.name, [62.0, y + 10.0, text_w, 22.0], F_ACC, p.ink);
             let state_str = if row.embedded {
@@ -1344,8 +1345,9 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         let x = ADD_CARD_X[i];
         let box_ = [x, 92.0, ADD_CARD_W, 104.0];
         st.canvas.fill(box_, 16.0, if st.hover == hit { p.hover } else { p.muted });
-        st.canvas.draw_platform_badge(x + (ADD_CARD_W - 36.0) / 2.0, 112.0, 36.0, kind);
         let label = kind.add_label();
+        st.canvas
+            .draw_platform_badge(x + (ADD_CARD_W - 36.0) / 2.0, 112.0, 36.0, kind, label);
         st.canvas.text(label, [x, 156.0, ADD_CARD_W, 24.0], F_BTN, p.ink);
     }
 
@@ -1360,7 +1362,8 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
     } else {
         for (i, row) in st.candidates.iter().take(3).enumerate() {
             let y = 238.0 + i as f32 * 52.0;
-            st.canvas.draw_platform_badge(24.0, y + 12.0, 26.0, row.kind);
+            st.canvas
+                .draw_platform_badge(24.0, y + 12.0, 26.0, row.kind, row.label);
             st.canvas.text(&row.name, [58.0, y + 6.0, 250.0, 22.0], F_ACC, p.ink);
             st.canvas.text(
                 &format!("{} · PID {}", row.label, row.pid),

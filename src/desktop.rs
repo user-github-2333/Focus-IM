@@ -632,7 +632,7 @@ unsafe fn installed_path(kind: Kind) -> Option<PathBuf> {
     }
 }
 
-pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
+pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<Option<&'static str>> {
     let mut path = installed_path(kind);
     if path.is_none() {
         let mut buf = [0u16; 1024];
@@ -640,7 +640,7 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
             Kind::WeChat => "微信主程序\0Weixin.exe;WeChat.exe\0",
             Kind::Qq => "QQ 主程序\0QQ.exe\0",
             Kind::Feishu => {
-                "润工作/飞书主程序\0Rwork3.0.exe;Rwork.exe;Feishu.exe;Lark.exe\0"
+                "飞书系主程序\0Rwork3.0.exe;Rwork.exe;Feishu.exe;Lark.exe\0"
             }
             Kind::DingTalk => "钉钉主程序\0DingTalk.exe\0",
         });
@@ -656,7 +656,7 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
             ..Default::default()
         };
         if GetOpenFileNameW(&mut ofn) == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let len = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
         path = Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
@@ -670,10 +670,11 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
             Kind::DingTalk => "请选择 DingTalk.exe",
         }));
     }
+    let label = kind.label_for_path(&path);
     std::process::Command::new(&path)
         .current_dir(path.parent().unwrap())
         .spawn()?;
-    Ok(())
+    Ok(Some(label))
 }
 
 pub unsafe fn tray_set_version_v4(host: HWND) -> bool {

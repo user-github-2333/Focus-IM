@@ -68,6 +68,11 @@ pub fn validate_note(original: &str, candidate: &str) -> std::result::Result<Str
 // 内嵌应用图标（原型本身为 PNG，来自 docs/ui-design/assets）；微信与 QQ 图标改由 Direct2D 原生矢量精确绘制原型 SVG。
 const ICON_APP_PNG: &[u8] = include_bytes!("assets/focus-window.png");
 
+// 官方品牌图标：飞书/Lark（App Store 官方图标）、润工作 3.0 与钉钉（客户端自带官方图标）。
+const ICON_FEISHU_PNG: &[u8] = include_bytes!("assets/platform/feishu.png");
+const ICON_RWORK_PNG: &[u8] = include_bytes!("assets/platform/rwork.png");
+const ICON_DINGTALK_PNG: &[u8] = include_bytes!("assets/platform/dingtalk.png");
+
 // 官方 docs/ui-design/assets/wechat.svg (viewBox 0 0 50 50)
 const WECHAT_SVG_GREEN: &str = "M4.77,20.83c0,3.73,1.97,7.09,5.06,9.36,.25,.18,.41,.47,.41,.81,0,.11-.02,.21-.05,.32-.25,.93-.64,2.43-.66,2.5-.03,.12-.08,.24-.08,.36,0,.27,.22,.5,.49,.5,.11,0,.19-.04,.28-.09l3.21-1.88c.24-.14,.5-.23,.78-.23,.15,0,.29,.02,.43,.07,1.5,.44,3.11,.68,4.78,.68,8.09,0,14.65-5.54,14.65-12.38s-6.56-12.38-14.65-12.38S4.77,13.99,4.77,20.83";
 const WECHAT_SVG_WHITE: &str = "M20.82,30.03c0,5.7,5.46,10.31,12.2,10.31,1.39,0,2.74-.2,3.98-.57,.11-.03,.23-.05,.36-.05,.23,0,.45,.07,.65,.19l2.67,1.56c.07,.04,.15,.08,.23,.08,.22,0,.41-.18,.41-.41,0-.1-.04-.2-.07-.3-.02-.06-.34-1.3-.55-2.08-.02-.09-.04-.17-.04-.26,0-.28,.13-.52,.34-.67,2.57-1.89,4.22-4.69,4.22-7.79,0-5.7-5.46-10.31-12.2-10.31s-12.2,4.62-12.2,10.31";
@@ -478,6 +483,37 @@ unsafe fn decode_png_premul(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 unsafe fn cached_app_icon() -> Option<&'static (u32, u32, Vec<u8>)> {
     static ICON: std::sync::OnceLock<Option<(u32, u32, Vec<u8>)>> = std::sync::OnceLock::new();
     ICON.get_or_init(|| decode_png_premul(ICON_APP_PNG)).as_ref()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PlatformIcon {
+    Feishu,
+    Rwork,
+    DingTalk,
+}
+
+impl PlatformIcon {
+    fn for_badge(kind: Kind, label: &str) -> Option<Self> {
+        match kind {
+            Kind::Feishu if label == "润工作" => Some(Self::Rwork),
+            Kind::Feishu => Some(Self::Feishu),
+            Kind::DingTalk => Some(Self::DingTalk),
+            _ => None,
+        }
+    }
+}
+
+unsafe fn cached_platform_icon(icon: PlatformIcon) -> Option<&'static (u32, u32, Vec<u8>)> {
+    static FEISHU: std::sync::OnceLock<Option<(u32, u32, Vec<u8>)>> = std::sync::OnceLock::new();
+    static RWORK: std::sync::OnceLock<Option<(u32, u32, Vec<u8>)>> = std::sync::OnceLock::new();
+    static DINGTALK: std::sync::OnceLock<Option<(u32, u32, Vec<u8>)>> = std::sync::OnceLock::new();
+    match icon {
+        PlatformIcon::Feishu => FEISHU.get_or_init(|| decode_png_premul(ICON_FEISHU_PNG)).as_ref(),
+        PlatformIcon::Rwork => RWORK.get_or_init(|| decode_png_premul(ICON_RWORK_PNG)).as_ref(),
+        PlatformIcon::DingTalk => DINGTALK
+            .get_or_init(|| decode_png_premul(ICON_DINGTALK_PNG))
+            .as_ref(),
+    }
 }
 
 // 精确面积加权盒滤波（Area-Averaging Box Filter）降采样 Premultiplied BGRA，
@@ -1218,6 +1254,7 @@ pub struct Canvas {
     avatars: HashMap<(String, u32), Option<ID2D1Bitmap>>,
     mem_avatars: HashMap<(usize, u32), (std::sync::Weak<client::Avatar>, ID2D1Bitmap)>,
     scaled_app_icons: std::cell::RefCell<HashMap<u32, ID2D1Bitmap>>,
+    scaled_platform_icons: std::cell::RefCell<HashMap<(u8, u32), ID2D1Bitmap>>,
     vectors: Option<PlatformVectors>,
     gradients: Option<PlatformGradients>,
     current_dpi: std::cell::Cell<u32>,
@@ -1265,6 +1302,73 @@ impl Canvas {
         }
         cache.insert(phys, bmp.clone());
         Some(bmp)
+    }
+
+    unsafe fn draw_platform_icon(
+        &self,
+        icon: PlatformIcon,
+        x: f32,
+        y: f32,
+        size: f32,
+    ) -> bool {
+        let dpi = self.current_dpi.get().max(96) as f32;
+        let phys = ((size * dpi / 96.0).round() as u32).clamp(12, 256);
+        let key = (icon as u8, phys);
+        let cached = self.scaled_platform_icons.borrow().get(&key).cloned();
+        let bmp = if let Some(bmp) = cached {
+            bmp
+        } else {
+            let Some((sw, sh, raw)) = cached_platform_icon(icon) else {
+                return false;
+            };
+            let (bw, bh, owned);
+            let pixels: &[u8] = if phys < *sw {
+                owned = downsample_premul(raw, *sw, *sh, phys, phys);
+                bw = phys;
+                bh = phys;
+                &owned
+            } else {
+                bw = *sw;
+                bh = *sh;
+                raw
+            };
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let Ok(bmp) = self.dc.CreateBitmap(
+                D2D_SIZE_U { width: bw, height: bh },
+                Some(pixels.as_ptr().cast()),
+                bw * 4,
+                &props,
+            ) else {
+                return false;
+            };
+            let mut cache = self.scaled_platform_icons.borrow_mut();
+            if cache.len() >= 48 {
+                cache.clear();
+            }
+            cache.insert(key, bmp.clone());
+            bmp
+        };
+        let rect = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + size,
+            bottom: y + size,
+        };
+        self.dc.DrawBitmap(
+            &bmp,
+            Some(&rect),
+            1.0,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
+        true
     }
 
     unsafe fn create_target(
@@ -1351,6 +1455,7 @@ impl Canvas {
             avatars: HashMap::new(),
             mem_avatars: HashMap::new(),
             scaled_app_icons: std::cell::RefCell::new(HashMap::new()),
+            scaled_platform_icons: std::cell::RefCell::new(HashMap::new()),
             vectors,
             gradients,
             current_dpi: std::cell::Cell::new(96),
@@ -1395,6 +1500,7 @@ impl Canvas {
                     self.avatars.clear();
                     self.mem_avatars.clear();
                     self.scaled_app_icons.borrow_mut().clear();
+                    self.scaled_platform_icons.borrow_mut().clear();
                     InvalidateRect(w, null(), 0);
                 }
             }
@@ -1642,8 +1748,21 @@ impl Canvas {
         }
     }
 
-    pub(crate) unsafe fn draw_platform_badge(&self, x: f32, y: f32, size: f32, kind: Kind) {
-        // 仅有微信/QQ 预置矢量路径；飞书系与钉钉用圆角几何拼出品牌图标。
+    pub(crate) unsafe fn draw_platform_badge(
+        &self,
+        x: f32,
+        y: f32,
+        size: f32,
+        kind: Kind,
+        label: &str,
+    ) {
+        // 飞书系（润工作/飞书/Lark）与钉钉优先绘制官方品牌图标；图片解码失败时才退回几何图形。
+        if let Some(icon) = PlatformIcon::for_badge(kind, label) {
+            if self.draw_platform_icon(icon, x, y, size) {
+                return;
+            }
+        }
+        // 微信/QQ 使用预置矢量路径。
         if matches!(kind, Kind::WeChat | Kind::Qq) {
             if let Some(vec) = &self.vectors {
                 let mut prev = Default::default();
@@ -1700,20 +1819,20 @@ impl Canvas {
                 self.fill([x + 4.4 * s, y + 7.0 * s, 8.2 * s, 2.2 * s], 1.1 * s, 0xE53935);
             }
             Kind::Feishu => {
-                // 蓝色圆角底 + 白色飞鸟双翼，贴近润工作/飞书/Lark 的品牌色。
-                self.fill([x, y, size, size], size * 0.30, 0x3370FF);
+                // 官方图标解码失败时的兜底：蓝色圆角底 + 飞鸟轮廓。
+                self.fill([x, y, size, size], size * 0.24, 0xFFFFFF);
                 let s = size / 17.0;
-                self.fill([x + 3.4 * s, y + 5.2 * s, 6.2 * s, 2.4 * s], 1.2 * s, 0xFFFFFF);
-                self.fill([x + 7.4 * s, y + 8.2 * s, 6.2 * s, 2.4 * s], 1.2 * s, 0xE6F0FF);
-                self.fill([x + 5.2 * s, y + 7.4 * s, 4.2 * s, 3.0 * s], 1.4 * s, 0xFFFFFF);
+                self.fill([x + 3.2 * s, y + 6.8 * s, 6.6 * s, 5.6 * s], 2.4 * s, 0x3370FF);
+                self.fill([x + 7.2 * s, y + 4.0 * s, 5.6 * s, 5.2 * s], 2.2 * s, 0x14C9C2);
+                self.fill([x + 7.4 * s, y + 6.2 * s, 6.0 * s, 4.4 * s], 2.0 * s, 0x245BDB);
             }
             Kind::DingTalk => {
-                // 钉钉品牌蓝 + 白色下行飞翼。
-                self.fill([x, y, size, size], size * 0.30, 0x0089FF);
+                // 官方图标解码失败时的兜底：钉钉蓝圆角底 + 白色飞翼。
+                self.fill([x, y, size, size], size * 0.24, 0x0089FF);
                 let s = size / 17.0;
-                self.fill([x + 3.6 * s, y + 3.8 * s, 9.8 * s, 3.2 * s], 1.5 * s, 0xFFFFFF);
-                self.fill([x + 5.4 * s, y + 6.4 * s, 8.0 * s, 3.2 * s], 1.5 * s, 0xE6F4FF);
-                self.fill([x + 7.2 * s, y + 9.0 * s, 6.2 * s, 3.0 * s], 1.4 * s, 0xFFFFFF);
+                self.fill([x + 3.8 * s, y + 4.0 * s, 9.2 * s, 3.2 * s], 1.5 * s, 0xFFFFFF);
+                self.fill([x + 5.4 * s, y + 6.8 * s, 7.6 * s, 3.2 * s], 1.5 * s, 0xE6F4FF);
+                self.fill([x + 7.4 * s, y + 9.6 * s, 5.6 * s, 3.0 * s], 1.4 * s, 0xFFFFFF);
             }
         }
     }
@@ -1815,7 +1934,7 @@ impl Canvas {
             let cx = side_dip + gw / 2.0;
             let cy = l.h_dip / 2.0;
             if let Some(item) = &v.active_item {
-                self.draw_platform_badge(cx - 22.0, cy - 96.0, 44.0, item.kind);
+                self.draw_platform_badge(cx - 22.0, cy - 96.0, 44.0, item.kind, item.label);
                 self.text(&item.name, [side_dip + 24.0, cy - 40.0, (gw - 48.0).max(0.0), 30.0], F_HERO, p.ink);
                 if let Some(err) = item.failed {
                     self.text(err, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
@@ -1858,7 +1977,7 @@ impl Canvas {
                 self.draw_app_emblem(cx, cy - 82.0, p);
                 self.text("添加第一个窗口", [side_dip + 24.0, cy - 40.0, (gw - 48.0).max(0.0), 30.0], F_HERO, p.ink);
                 self.text(
-                    "选择微信、QQ、飞书/润工作或钉钉，把已登录的窗口放到这里。",
+                    "选择微信、QQ、飞书系或钉钉，把已登录的窗口放到这里。",
                     [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0],
                     F_SUB_C,
                     p.minor,
@@ -2001,7 +2120,13 @@ impl Canvas {
             self.draw_item_avatar(item, tile, tile_base, tile_alpha);
 
             // 右下角 17 DIP 平台小标
-            self.draw_platform_badge(tile[0] + tile[2] - 14.0, tile[1] + tile[3] - 14.0, 17.0, item.kind);
+            self.draw_platform_badge(
+                tile[0] + tile[2] - 14.0,
+                tile[1] + tile[3] - 14.0,
+                17.0,
+                item.kind,
+                item.label,
+            );
 
             // 独立窗口右上角 ↗ 标记；已接入有未读时右上角红数字角标(高18)或红点(9)
             if !item.embedded {
@@ -2413,8 +2538,13 @@ unsafe fn paint_popover(w: HWND, dc: HDC, st: &mut PopoverState) {
                 if hovered {
                     st.canvas.fill([6.0, y + 1.0, cw - 12.0, h - 2.0], 10.0, p.hover);
                 }
-                st.canvas
-                    .draw_platform_badge(13.0, y + (h - 16.0) / 2.0, 16.0, *kind);
+                st.canvas.draw_platform_badge(
+                    13.0,
+                    y + (h - 16.0) / 2.0,
+                    16.0,
+                    *kind,
+                    label,
+                );
                 let bw = (st.canvas.measure_text(badge, F_BADGE) + 12.0).clamp(20.0, 62.0);
                 let bh = 18.0;
                 let bx = cw - 12.0 - bw;
@@ -3199,8 +3329,13 @@ unsafe fn paint_tray_popup(w: HWND, dc: HDC, st: &mut TrayPopupData) {
         }
         let avatar_box = [14.0, y + (TRAY_POPUP_ROW_H - 30.0) / 2.0, 30.0, 30.0];
         st.canvas.draw_item_avatar(&item, avatar_box, 30.0, 1.0);
-        st.canvas
-            .draw_platform_badge(avatar_box[0] + 18.0, avatar_box[1] + 18.0, 14.0, item.kind);
+        st.canvas.draw_platform_badge(
+            avatar_box[0] + 18.0,
+            avatar_box[1] + 18.0,
+            14.0,
+            item.kind,
+            item.label,
+        );
 
         let badge_label = desktop::format_unread_badge(item.count);
         let bw = (st.canvas.measure_text(&badge_label, F_BADGE) + 14.0).clamp(22.0, 66.0);

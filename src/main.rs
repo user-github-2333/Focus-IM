@@ -4185,7 +4185,7 @@ unsafe fn run_pending_modal(host: HWND) {
                                     dlg,
                                     cur_dark,
                                     "启用开机自动启动？",
-                                    "将在当前用户登录项添加 Focus Window。\n不会自动登录微信、QQ、飞书/润工作或钉钉账号。",
+                                    "将在当前用户登录项添加 Focus Window。\n不会自动登录微信、QQ、飞书系或钉钉账号。",
                                     "启用",
                                     false,
                                 )
@@ -4298,7 +4298,7 @@ unsafe fn run_pending_modal(host: HWND) {
                         host,
                         cur_dark,
                         "退出 Focus Window？",
-                        "已接入的窗口将恢复独立运行。\n微信、QQ、飞书/润工作和钉钉会保持登录，不会被关闭。",
+                        "已接入的窗口将恢复独立运行。\n微信、QQ、飞书系和钉钉会保持登录，不会被关闭。",
                         "退出",
                         true,
                     ) {
@@ -4386,20 +4386,27 @@ unsafe fn run_pending_modal(host: HWND) {
             dialogs::show_add(host, dark, candidates, |dlg| ACTIVE_DLG.set(dlg), &mut |act| {
                 match act {
                     dialogs::AddAction::Launch(kind) => {
-                        if let Err(e) = desktop::launch(host, kind) {
-                            APP.with(|cell| {
-                                if let Ok(mut s) = cell.try_borrow_mut() {
-                                    if let Some(app) = s.as_mut() {
-                                        app.show_toast(format!("无法启动{}：{e}", kind.add_label()));
+                        let label = match desktop::launch(host, kind) {
+                            Ok(Some(label)) => label,
+                            Ok(None) => return (vec![], false),
+                            Err(e) => {
+                                APP.with(|cell| {
+                                    if let Ok(mut s) = cell.try_borrow_mut() {
+                                        if let Some(app) = s.as_mut() {
+                                            app.show_toast(format!(
+                                                "无法启动{}：{e}",
+                                                kind.add_label()
+                                            ));
+                                        }
                                     }
-                                }
-                            });
-                            return (vec![], false);
-                        }
+                                });
+                                return (vec![], false);
+                            }
+                        };
                         APP.with(|cell| {
                             if let Ok(mut s) = cell.try_borrow_mut() {
                                 if let Some(app) = s.as_mut() {
-                                    app.show_toast(format!("正在启动{}，登录后可接入", kind.add_label()));
+                                    app.show_toast(format!("正在启动{label}，登录后可接入"));
                                 }
                             }
                         });

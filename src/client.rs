@@ -652,12 +652,29 @@ impl Kind {
         }
     }
 
-    // 添加账号、启动提示等尚未区分具体客户端的场景，飞书系统一显示为「飞书/润工作」。
+    // 添加账号等尚未区分具体客户端的场景，飞书系统一显示为「飞书系」。
     pub fn add_label(self) -> &'static str {
         match self {
-            Self::Feishu => "飞书/润工作",
+            Self::Feishu => "飞书系",
             _ => self.label(),
         }
+    }
+
+    // 已知可执行文件路径时，飞书系按实际客户端返回品牌名（润工作/Lark/飞书）。
+    pub fn label_for_path(self, path: &std::path::Path) -> &'static str {
+        if self == Self::Feishu {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("rwork") {
+                    return "润工作";
+                }
+                if lower.starts_with("lark") {
+                    return "Lark";
+                }
+            }
+            return "飞书";
+        }
+        self.label()
     }
 
     // Electron/Chromium 客户端共享同一套嵌入、焦点与采样语义。
@@ -2448,7 +2465,7 @@ fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
 }
 
 // 仅保留头像内的原始像素，绘制时直接采样到当前 DPI 的物理尺寸。
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Avatar {
     side: usize,
     pixels: Vec<u8>,
@@ -2821,10 +2838,380 @@ unsafe fn feishu_avatar_rect(hwnd: HWND) -> Option<windows::Win32::Foundation::R
     })
 }
 
+// ===== 润工作头像：读取本地 profile 中当前用户的 avatar 地址并下载真实头像 =====
+// Local Storage(LevelDB) 中保存的是 base64 编码的当前用户资料 JSON，只提取头像 URL，不触碰或记录任何令牌。
+
+unsafe fn is_rwork_process(pid: u32) -> bool {
+    process_image_path(pid)
+        .and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
+        .is_some_and(|name| name.starts_with("rwork"))
+}
+
+fn base64_decode_loose(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 3 / 4 + 3);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in src {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn json_string_field(bytes: &[u8], key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut pos = 0usize;
+    while let Some(rel) = find_bytes(&bytes[pos..], needle.as_bytes()) {
+        let mut i = pos + rel + needle.len();
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'"') {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                if let Ok(value) = std::str::from_utf8(&bytes[start..i]) {
+                    if !value.is_empty() {
+                        return Some(value.to_owned());
+                    }
+                }
+            }
+            return None;
+        }
+        pos = pos + rel + needle.len();
+        if pos >= bytes.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn avatar_url_from_profile_json(bytes: &[u8]) -> Option<String> {
+    for key in ["avatar_middle", "avatar_big", "avatar_url"] {
+        if let Some(url) = json_string_field(bytes, key) {
+            let valid = (url.starts_with("https://") || url.starts_with("http://"))
+                && url.len() <= 2048
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+            if valid {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+fn base64_is_alphabet(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+fn avatar_urls_in_leveldb_bytes(data: &[u8]) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        if !base64_is_alphabet(data[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < data.len() && base64_is_alphabet(data[i]) {
+            i += 1;
+        }
+        let run = &data[start..i];
+        if run.len() < 120 {
+            continue;
+        }
+        let decoded = base64_decode_loose(run);
+        if decoded.len() < 32 {
+            continue;
+        }
+        if let Some(url) = avatar_url_from_profile_json(&decoded) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+fn find_rwork_avatar_url() -> Option<String> {
+    use std::time::UNIX_EPOCH;
+    let appdata = std::env::var_os("APPDATA")?;
+    let mut files: Vec<(u128, PathBuf)> = Vec::new();
+    let roots = std::fs::read_dir(&appdata).ok()?;
+    for entry in roots.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("larkshell") && !name.starts_with("rwork") {
+            continue;
+        }
+        let users = entry.path().join("aha").join("users");
+        let Ok(users) = std::fs::read_dir(users) else {
+            continue;
+        };
+        for user in users.flatten() {
+            let Ok(profiles) = std::fs::read_dir(user.path()) else {
+                continue;
+            };
+            for profile in profiles.flatten() {
+                let pname = profile.file_name().to_string_lossy().to_ascii_lowercase();
+                if !pname.starts_with("profile_") {
+                    continue;
+                }
+                let leveldb = profile.path().join("Local Storage").join("leveldb");
+                let Ok(entries) = std::fs::read_dir(&leveldb) else {
+                    continue;
+                };
+                for f in entries.flatten() {
+                    let path = f.path();
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase());
+                    if !matches!(ext.as_deref(), Some("ldb") | Some("log")) {
+                        continue;
+                    }
+                    let Ok(meta) = f.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+                        continue;
+                    }
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    files.push((mtime, path));
+                }
+            }
+        }
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    let mut latest: Option<String> = None;
+    for (_, path) in files {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        for url in avatar_urls_in_leveldb_bytes(&bytes) {
+            latest = Some(url);
+        }
+    }
+    latest
+}
+
+struct GdiplusDecodeApi {
+    create_from_stream: unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void) -> i32,
+    get_w: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32,
+    get_h: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32,
+    lock_bits: unsafe extern "system" fn(*mut std::ffi::c_void, *const GpRectI, u32, i32, *mut GpBitmapData) -> i32,
+    unlock_bits: unsafe extern "system" fn(*mut std::ffi::c_void, *mut GpBitmapData) -> i32,
+    dispose: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    mem_stream: unsafe extern "system" fn(*const u8, u32) -> *mut std::ffi::c_void,
+}
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    version: u32,
+    debug_cb: usize,
+    suppress_bg: i32,
+    suppress_codecs: i32,
+}
+#[repr(C)]
+struct GpRectI {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+#[repr(C)]
+struct GpBitmapData {
+    width: u32,
+    height: u32,
+    stride: i32,
+    pixel_format: i32,
+    scan0: *mut u8,
+    reserved: usize,
+}
+
+unsafe fn gdiplus_decode_api() -> Option<&'static GdiplusDecodeApi> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type FnStartup = unsafe extern "system" fn(
+        *mut usize,
+        *const GdiplusStartupInput,
+        *mut std::ffi::c_void,
+    ) -> i32;
+    static INIT: std::sync::OnceLock<Option<GdiplusDecodeApi>> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let lib = LoadLibraryW(w!("gdiplus.dll"));
+        if lib.is_null() {
+            return None;
+        }
+        let startup: FnStartup =
+            std::mem::transmute(GetProcAddress(lib, b"GdiplusStartup\0".as_ptr())?);
+        let mut token = 0usize;
+        let input = GdiplusStartupInput {
+            version: 1,
+            debug_cb: 0,
+            suppress_bg: 0,
+            suppress_codecs: 0,
+        };
+        if startup(&mut token, &input, null_mut()) != 0 {
+            return None;
+        }
+        let shlwapi = LoadLibraryW(w!("shlwapi.dll"));
+        if shlwapi.is_null() {
+            return None;
+        }
+        let mem_stream: unsafe extern "system" fn(*const u8, u32) -> *mut std::ffi::c_void =
+            std::mem::transmute(GetProcAddress(shlwapi, b"SHCreateMemStream\0".as_ptr())?);
+        Some(GdiplusDecodeApi {
+            create_from_stream: std::mem::transmute(GetProcAddress(
+                lib,
+                b"GdipCreateBitmapFromStream\0".as_ptr(),
+            )?),
+            get_w: std::mem::transmute(GetProcAddress(lib, b"GdipGetImageWidth\0".as_ptr())?),
+            get_h: std::mem::transmute(GetProcAddress(lib, b"GdipGetImageHeight\0".as_ptr())?),
+            lock_bits: std::mem::transmute(GetProcAddress(lib, b"GdipBitmapLockBits\0".as_ptr())?),
+            unlock_bits: std::mem::transmute(GetProcAddress(
+                lib,
+                b"GdipBitmapUnlockBits\0".as_ptr(),
+            )?),
+            dispose: std::mem::transmute(GetProcAddress(lib, b"GdipDisposeImage\0".as_ptr())?),
+            mem_stream,
+        })
+    })
+    .as_ref()
+}
+
+unsafe fn decode_image_to_avatar(bytes: &[u8]) -> Option<Avatar> {
+    let api = gdiplus_decode_api()?;
+    let stream = (api.mem_stream)(bytes.as_ptr(), bytes.len() as u32);
+    if stream.is_null() {
+        return None;
+    }
+    let mut img = null_mut();
+    let st = (api.create_from_stream)(stream, &mut img);
+    // 释放 COM IStream (vtable slot 2 = Release)
+    let vtbl = *(stream as *const *const usize);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        std::mem::transmute(*vtbl.add(2));
+    release(stream);
+    if st != 0 || img.is_null() {
+        return None;
+    }
+    let (mut sw, mut sh) = (0u32, 0u32);
+    if (api.get_w)(img, &mut sw) != 0
+        || (api.get_h)(img, &mut sh) != 0
+        || sw < 16
+        || sh < 16
+        || sw > 2048
+        || sh > 2048
+    {
+        (api.dispose)(img);
+        return None;
+    }
+    let side = sw.min(sh);
+    let rect = GpRectI {
+        x: ((sw - side) / 2) as i32,
+        y: ((sh - side) / 2) as i32,
+        w: side as i32,
+        h: side as i32,
+    };
+    let mut data = GpBitmapData {
+        width: 0,
+        height: 0,
+        stride: 0,
+        pixel_format: 0,
+        scan0: null_mut(),
+        reserved: 0,
+    };
+    // ImageLockModeRead=1, PixelFormat32bppARGB=0x26200A；内存顺序为 BGRA。
+    if (api.lock_bits)(img, &rect, 1, 0x0026_200A, &mut data) != 0
+        || data.scan0.is_null()
+        || data.width != side
+        || data.height != side
+    {
+        (api.dispose)(img);
+        return None;
+    }
+    let mut pixels = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side as usize {
+        let row = if data.stride >= 0 {
+            data.scan0.add(y * data.stride as usize)
+        } else {
+            data.scan0.sub(y * (-data.stride) as usize)
+        };
+        for x in 0..side as usize {
+            let px = row.add(x * 4);
+            let a = *px.add(3) as u32;
+            let dst = (y * side as usize + x) * 4;
+            // 头像可能带透明通道；先合成到白底，保证后续圆形采样不出现黑边。
+            let comp = |v: u8| ((v as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+            pixels[dst] = comp(*px);
+            pixels[dst + 1] = comp(*px.add(1));
+            pixels[dst + 2] = comp(*px.add(2));
+            pixels[dst + 3] = 255;
+        }
+    }
+    (api.unlock_bits)(img, &mut data);
+    (api.dispose)(img);
+    Some(Avatar {
+        side: side as usize,
+        pixels,
+    })
+}
+
+fn rwork_profile_avatar() -> Option<Avatar> {
+    static CACHE: Mutex<Option<(String, Option<Avatar>, Instant)>> = Mutex::new(None);
+    let url = find_rwork_avatar_url()?;
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((cached_url, cached_avatar, at)) = cache.as_ref() {
+            if *cached_url == url && at.elapsed() < Duration::from_secs(90) {
+                return cached_avatar.clone();
+            }
+        }
+    }
+    let bytes = unsafe { updater::download_small_file(&url, 5000) };
+    let avatar = bytes.and_then(|b| unsafe { decode_image_to_avatar(&b) });
+    if avatar.as_ref().is_some_and(Avatar::is_achromatic) {
+        // 纯色占位图不是真实头像，保留给下次探测继续刷新。
+        return None;
+    }
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((url, avatar.clone(), Instant::now()));
+    }
+    avatar
+}
+
 // 仅通过 Windows 标准 UIA 读取窗口左上角头像按钮的公开 Name 与头像小区域，绝不读进程内存或聊天内容。
 unsafe fn probe_account(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     hwnd: HWND,
+    pid: u32,
     kind: Kind,
     want_avatar: bool,
     allow_screen: bool,
@@ -2838,6 +3225,13 @@ unsafe fn probe_account(
     if kind == Kind::Feishu {
         if !want_avatar {
             return None;
+        }
+        // 润工作优先从其本地 profile 的当前用户 JSON 读取头像地址并下载真实头像；
+        // 失败（未登录/网络不可达/资料未落盘）再回退到像素截图。
+        if is_rwork_process(pid) {
+            if let Some(avatar) = rwork_profile_avatar() {
+                return Some((None, Some(avatar)));
+            }
         }
         return feishu_avatar_rect(hwnd)
             .and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen))
@@ -3989,7 +4383,7 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                         continue;
                     }
                     if let Some((account, avatar)) =
-                        probe_account(uia, hwnd_ptr, kind, avatar_at.is_some(), allow_screen)
+                        probe_account(uia, hwnd_ptr, pid, kind, avatar_at.is_some(), allow_screen)
                     {
                         if out_tx
                             .send(AccountResult {

@@ -732,6 +732,16 @@ unsafe fn read_winhttp_body(req: *mut c_void) -> Result<Vec<u8>, UpdateError> {
     Ok(body)
 }
 
+// 供账户头像等小文件下载复用，限制体积与超时，失败时由调用方回退截图。
+pub(crate) unsafe fn download_small_file(url: &str, timeout_ms: i32) -> Option<Vec<u8>> {
+    let (_session, _connect, request, status) =
+        open_winhttp_request(url, "", timeout_ms, true).ok()?;
+    if status != 200 {
+        return None;
+    }
+    read_winhttp_body(request.0).ok()
+}
+
 fn parse_tag_from_location(location: &str) -> Option<String> {
     let clean = location.split('#').next()?.split('?').next()?.trim_end_matches('/');
     let (_, tag) = clean.rsplit_once("/releases/tag/")?;
