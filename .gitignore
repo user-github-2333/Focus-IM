@@ -1,5 +1,7 @@
 /work/
 /dist/
 /target/
+__pycache__/
+*.pyc
 /macos/.build/
 /macos/dist/

@@ -1,0 +1,165 @@
+name: Sync upstream & release
+
+on:
+  schedule:
+    # 每 6 小时检查一次上游 main（UTC 00:00 / 06:00 / 12:00 / 18:00）。
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      release_now:
+        description: "即使上游没有新提交，也递增版本并构建发布"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  sync-build-release:
+    name: Sync upstream and release Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Check and merge upstream
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Oct1AtJoe/FocusWindow.git
+          git fetch --no-tags upstream main
+          new_commits=$(git rev-list --count HEAD..upstream/main)
+          echo "上游 main 新提交数: $new_commits"
+          release_now="${{ inputs.release_now }}"
+          if [ "$new_commits" -gt 0 ]; then
+            if ! git merge --no-ff --no-edit upstream/main -m "chore: sync upstream main"; then
+              if python .github/scripts/resolve_version_conflict.py; then
+                git add -A
+                git commit --no-edit
+                echo "已自动合并上游，仅版本号冲突自动采用上游后重新递增。"
+              else
+                git merge --abort || true
+                existing=$(gh issue list --state open --search "上游同步冲突 in:title" --json number --jq 'length' || echo 0)
+                if [ "$existing" = "0" ]; then
+                  body=$(printf '自动同步 Oct1AtJoe/FocusWindow 的 main 时发生合并冲突，已中止本次构建与发布。\n\n运行记录：%s/%s/actions/runs/%s\n\n请在本地解决冲突并推送 main 后，手动触发本工作流。' "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}")
+                  gh issue create --title "上游同步冲突：需要人工处理" --body "$body"
+                fi
+                echo "should_release=false" >> "$GITHUB_OUTPUT"
+                exit 1
+              fi
+            fi
+          elif [ "$release_now" = "true" ]; then
+            echo "上游无新提交，按手动 release_now 请求继续发布。"
+          else
+            echo "上游无新提交，跳过构建与发布。"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
+      - name: Bump release version
+        id: version
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          latest_tag=$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName --jq '.[0].tagName // ""' 2>/dev/null || true)
+          echo "最新已发布版本: ${latest_tag:-<无>}"
+          export LATEST_RELEASE_TAG="$latest_tag"
+          python .github/scripts/bump_version.py
+
+      - name: Show Rust version
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Compile tests (no run)
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        run: cargo test --release --locked --no-run
+
+      - name: Build release
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        run: cargo build --release --locked
+
+      - name: Stage portable EXE
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/FocusWindow.exe dist/FocusWindow.exe
+          ls -l dist/FocusWindow.exe
+          sha256sum dist/FocusWindow.exe
+
+      - name: Upload workflow artifact
+        if: steps.sync.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: FocusWindow-windows-x64-v${{ steps.version.outputs.version }}
+          path: dist/FocusWindow.exe
+          if-no-files-found: error
+
+      - name: Commit and push release version
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): v${{ steps.version.outputs.version }}"
+          git push origin HEAD:main
+
+      - name: Create GitHub release
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          commit="$(git rev-parse HEAD)"
+          sha="$(sha256sum dist/FocusWindow.exe | awk '{print $1}')"
+          notes=$(printf '自动同步上游 main 并云端构建发布。\n\n- 版本：v%s\n- 提交：%s\n- FocusWindow.exe SHA-256：`%s`' "$version" "$commit" "$sha")
+          gh release create "v$version" "dist/FocusWindow.exe#FocusWindow.exe" \
+            --repo "${{ github.repository }}" \
+            --title "FocusWindow v$version" \
+            --notes "$notes" \
+            --target "$commit" \
+            --latest
+
+      - name: Open failure issue
+        if: failure() && steps.sync.outcome == 'success' && steps.sync.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          existing=$(gh issue list --state open --search "自动同步构建失败 in:title" --json number --jq 'length' || echo 0)
+          if [ "$existing" = "0" ]; then
+            body=$(printf '自动同步上游或构建发布流程失败，本次流程未完成，请查看运行日志。\n\n运行记录：%s/%s/actions/runs/%s\n\n修复后可在 Actions 页面手动触发本工作流。' "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}")
+            gh issue create --title "自动同步构建失败：需要人工处理" --body "$body"
+          fi
