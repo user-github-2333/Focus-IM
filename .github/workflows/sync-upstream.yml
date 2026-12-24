@@ -94,7 +94,14 @@ jobs:
           commit="$(git rev-parse HEAD)"
           sha="$(sha256sum dist/FocusWindow.exe | awk '{print $1}')"
           base_desc="Oct1AtJoe/FocusWindow v1.3.0"
-          notes=$(printf '基于原版 %s（MIT License）构建的 fork 版本，保留原版功能并加入飞书系（润工作 / 飞书 / Lark）与钉钉支持。\n\n当前 fork 已冻结在 v1.3.0 代码基线，不包含原版 v1.3.1 及以后的闭源内容。\n\n- 基于原版：%s\n- 版本：v%s\n- 提交：%s\n- FocusWindow.exe SHA-256：`%s`' "$base_desc" "$base_desc" "$version" "$commit" "$sha")
+          prev_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          if [ -n "$prev_tag" ]; then
+            changes="$(git log "$prev_tag"..HEAD --no-merges --pretty=format:'- %s' | sed '/^$/d' || true)"
+          else
+            changes="$(git log -15 --no-merges --pretty=format:'- %s' | sed '/^$/d' || true)"
+          fi
+          [ -n "$changes" ] || changes="- 常规维护与问题修复"
+          notes=$(printf '基于原版 %s（MIT License）构建的 fork 版本，保留原版功能并加入飞书系（润工作 / 飞书 / Lark）与钉钉支持。\n\n当前 fork 已冻结在 v1.3.0 代码基线，不包含原版 v1.3.1 及以后的闭源内容。\n\n## 本次更新\n%s\n\n## 版本信息\n- 基于原版：%s\n- 版本：v%s\n- 提交：%s\n- 对比基线：%s\n- FocusWindow.exe SHA-256：`%s`' "$base_desc" "$changes" "$base_desc" "$version" "$commit" "${prev_tag:-<无>}" "$sha")
           gh release create "v$version" "dist/FocusWindow.exe#FocusWindow.exe" \
             --repo "${{ github.repository }}" \
             --title "FocusWindow v$version" \
