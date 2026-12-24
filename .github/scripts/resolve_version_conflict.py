@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Auto-resolve the expected Cargo version-only merge conflict.
+"""Auto-resolve the expected version-only merge conflict.
 
-Fork release commits bump the package version in Cargo.toml / Cargo.lock. When
-upstream also bumps its version, Git conflicts on those lines. Resolution is only
-allowed when our side differs from the merge base exclusively in those version
-fields; otherwise the caller aborts the merge and opens a manual-conflict issue.
+Fork release commits bump the version in Cargo.toml / Cargo.lock / src/app.rc.
+When upstream also bumps its version, Git conflicts on those lines. Resolution is
+only allowed when our side differs from the merge base exclusively in those
+version fields; otherwise the caller aborts the merge and opens a manual-conflict
+issue.
 """
 
 import re
@@ -13,7 +14,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ALLOWED = {"Cargo.toml", "Cargo.lock"}
+ALLOWED = {"Cargo.toml", "Cargo.lock", "src/app.rc"}
 PACKAGE_NAME = "multi-open-wechat"
 
 
@@ -64,12 +65,39 @@ def normalize_lock(text: str) -> str:
     return "\n".join(lines)
 
 
+def normalize_rc(text: str) -> str:
+    lines = []
+    seen: set[str] = set()
+    patterns = [
+        ("fileversion", r"^(\s*FILEVERSION\s+)\d+,\d+,\d+(?:,\d+)?"),
+        ("productversion", r"^(\s*PRODUCTVERSION\s+)\d+,\d+,\d+(?:,\d+)?"),
+        ("filevalue", r'^(\s*VALUE\s+"FileVersion"\s*,\s*")[^"]+(")'),
+        ("productvalue", r'^(\s*VALUE\s+"ProductVersion"\s*,\s*")[^"]+(")'),
+    ]
+    for raw in text.splitlines():
+        line = raw.rstrip("\r")
+        for name, pattern in patterns:
+            if re.match(pattern, line):
+                if name.endswith("value"):
+                    line = re.sub(pattern, r"\1<version>\2", line)
+                else:
+                    line = re.sub(pattern, r"\1<version>", line)
+                seen.add(name)
+                break
+        lines.append(line)
+    if len(seen) != len(patterns):
+        raise ValueError("src/app.rc 中缺少版本资源字段")
+    return "\n".join(lines)
+
+
 def normalize(path: str, data: bytes) -> str:
     text = data.decode("utf-8")
     if path == "Cargo.toml":
         return normalize_toml(text)
     if path == "Cargo.lock":
         return normalize_lock(text)
+    if path == "src/app.rc":
+        return normalize_rc(text)
     raise ValueError(f"不支持自动解决的文件: {path}")
 
 

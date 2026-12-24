@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute the next numeric release version and update Cargo manifests.
+"""Compute the next numeric release version and update version metadata.
 
 The in-app updater only accepts stable numeric SemVer releases that are strictly
 newer than the running version, so fork releases use consecutive X.Y.Z versions.
@@ -106,9 +106,47 @@ def update_lock_version(path: Path, version: str) -> None:
     raise ValueError(f"{path} 中未找到 {PACKAGE_NAME} 的 version")
 
 
+def update_rc_version(path: Path, version: tuple[int, int, int]) -> None:
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    dotted = format_version(version)
+    comma = f"{version[0]},{version[1]},{version[2]},0"
+    replacements = [
+        (r"^(\s*FILEVERSION\s+)\d+,\d+,\d+(?:,\d+)?", comma),
+        (r"^(\s*PRODUCTVERSION\s+)\d+,\d+,\d+(?:,\d+)?", comma),
+        (
+            r'^(\s*VALUE\s+"FileVersion"\s*,\s*")[^"]+(")',
+            f"{dotted}.0",
+        ),
+        (
+            r'^(\s*VALUE\s+"ProductVersion"\s*,\s*")[^"]+(")',
+            dotted,
+        ),
+    ]
+    seen: set[str] = set()
+    for index, line in enumerate(lines):
+        for pattern, value in replacements:
+            new_line, count = re.subn(
+                pattern,
+                lambda match, value=value: match.group(1)
+                + value
+                + (match.group(2) if match.lastindex and match.lastindex >= 2 else ""),
+                line,
+                count=1,
+            )
+            if count:
+                lines[index] = new_line
+                seen.add(pattern)
+                break
+    if len(seen) != len(replacements):
+        raise ValueError(f"{path} 中缺少版本资源字段")
+    path.write_text("".join(lines), encoding="utf-8", newline="")
+
+
 def main() -> int:
     cargo_path = ROOT / "Cargo.toml"
     lock_path = ROOT / "Cargo.lock"
+    rc_path = ROOT / "src" / "app.rc"
     current = read_toml_version(cargo_path.read_text(encoding="utf-8"), "Cargo.toml")
 
     candidates = [("Cargo.toml", current)]
@@ -127,6 +165,7 @@ def main() -> int:
 
     update_toml_version(cargo_path, next_text)
     update_lock_version(lock_path, next_text)
+    update_rc_version(rc_path, next_version)
 
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
