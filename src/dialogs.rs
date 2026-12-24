@@ -73,6 +73,7 @@ struct ConfirmState {
     title: String,
     body: String,
     confirm_label: String,
+    ok_w: f32,
     danger: bool,
     hover: i32,
     accepted: bool,
@@ -80,12 +81,25 @@ struct ConfirmState {
     canvas: Canvas,
 }
 
-fn confirm_hit(dx: f32, dy: f32) -> i32 {
+// 确认按钮按文字宽度自适应（最小 88 DIP，右侧固定对齐 376），避免较长文案溢出按钮或被截断。
+fn confirm_ok_width(label_w: f32) -> f32 {
+    (label_w + 36.0).max(88.0)
+}
+
+fn confirm_rects(ok_w: f32) -> ([f32; 4], [f32; 4]) {
+    let ok = [376.0 - ok_w, 144.0, ok_w, 38.0];
+    let cancel = [ok[0] - 10.0 - 84.0, 144.0, 84.0, 38.0];
+    (cancel, ok)
+}
+
+fn confirm_hit(ok_w: f32, dx: f32, dy: f32) -> i32 {
     if (352.0..=384.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
-        1
-    } else if (194.0..=278.0).contains(&dx) && (144.0..=182.0).contains(&dy) {
+        return 1;
+    }
+    let (cancel, ok) = confirm_rects(ok_w);
+    if (cancel[0]..=cancel[0] + cancel[2]).contains(&dx) && (cancel[1]..=cancel[1] + cancel[3]).contains(&dy) {
         2
-    } else if (288.0..=376.0).contains(&dx) && (144.0..=182.0).contains(&dy) {
+    } else if (ok[0]..=ok[0] + ok[2]).contains(&dx) && (ok[1]..=ok[1] + ok[3]).contains(&dy) {
         3
     } else {
         0
@@ -116,12 +130,13 @@ unsafe fn paint_confirm(w: HWND, dc: HDC, st: &mut ConfirmState) {
         st.canvas.text(line, [24.0, y, cw - 48.0, 22.0], F_SUB, p.minor);
         y += 22.0;
     }
+    let (cancel, ok) = confirm_rects(st.ok_w);
     st.canvas.fill(
-        [194.0, 144.0, 84.0, 38.0],
+        cancel,
         19.0,
         if st.hover == 2 { p.hover } else { p.muted },
     );
-    st.canvas.text("取消", [194.0, 144.0, 84.0, 38.0], F_BTN, p.ink);
+    st.canvas.text("取消", cancel, F_BTN, p.ink);
     let ok_bg = if st.danger {
         if st.hover == 3 { 0xD93654 } else { p.badge }
     } else if st.hover == 3 {
@@ -130,9 +145,8 @@ unsafe fn paint_confirm(w: HWND, dc: HDC, st: &mut ConfirmState) {
         p.accent
     };
     let ok_fg = if st.danger { 0xFFFFFF } else { p.on_accent };
-    st.canvas.fill([288.0, 144.0, 88.0, 38.0], 19.0, ok_bg);
-    st.canvas
-        .text(&st.confirm_label, [288.0, 144.0, 88.0, 38.0], F_BTN, ok_fg);
+    st.canvas.fill(ok, 19.0, ok_bg);
+    st.canvas.text(&st.confirm_label, ok, F_BTN, ok_fg);
     st.canvas.finish(w);
 }
 
@@ -158,6 +172,7 @@ unsafe extern "system" fn confirm_proc(w: HWND, m: u32, wp: usize, lp: isize) ->
         WM_MOUSEMOVE => {
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = confirm_hit(
+                st.ok_w,
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
                 ((lp >> 16) as i16 as f32) * 96.0 / dpi,
             );
@@ -170,6 +185,7 @@ unsafe extern "system" fn confirm_proc(w: HWND, m: u32, wp: usize, lp: isize) ->
         WM_LBUTTONUP => {
             let dpi = GetDpiForWindow(w).max(96) as f32;
             match confirm_hit(
+                st.ok_w,
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
                 ((lp >> 16) as i16 as f32) * 96.0 / dpi,
             ) {
@@ -254,11 +270,13 @@ pub unsafe fn show_confirm(
             y: (hr.top + hr.bottom) / 2,
         },
     );
+    let ok_w = confirm_ok_width(canvas.measure_text(confirm_label, F_BTN));
     let mut state = ConfirmState {
         dark,
         title: title.to_owned(),
         body: body.to_owned(),
         confirm_label: confirm_label.to_owned(),
+        ok_w,
         danger,
         hover: 0,
         accepted: false,
@@ -2585,6 +2603,31 @@ mod tests {
         assert_eq!(add_hit_raw(2, 1, 330.0, add_footer_y(1) + 18.0), 5);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_tray_hint_y(1) + 9.0), 0);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(0) + 10.0), 0);
+    }
+
+    #[test]
+    fn confirm_button_auto_widths_long_labels() {
+        // 较长文案（如「全部关闭并退出」）时确认按钮应随文字加宽，且仍与取消按钮、弹窗边缘保持间距。
+        let ok_w = confirm_ok_width(105.0);
+        assert!(ok_w >= 141.0);
+        let (cancel, ok) = confirm_rects(ok_w);
+        assert_eq!(ok[0] + ok[2], 376.0);
+        assert!(cancel[0] >= 24.0);
+        assert!(cancel[0] + cancel[2] < ok[0]);
+        assert_eq!(confirm_hit(ok_w, ok[0] + ok[2] - 4.0, 160.0), 3);
+        assert_eq!(confirm_hit(ok_w, cancel[0] + 4.0, 160.0), 2);
+        // 默认短文案保持原有最小 88 DIP 布局。
+        let (cancel, ok) = confirm_rects(confirm_ok_width(60.0));
+        assert_eq!((ok[0], ok[2]), (288.0, 88.0));
+        assert_eq!(cancel[0], 194.0);
+        unsafe {
+            let canvas = Canvas::new().expect("Direct2D canvas for text measurement");
+            let tw = canvas.measure_text("全部关闭并退出", F_BTN);
+            assert!(tw > 0.0);
+            assert!(tw + 24.0 <= confirm_ok_width(tw));
+            let (cancel, _) = confirm_rects(confirm_ok_width(tw));
+            assert!(cancel[0] >= 24.0);
+        }
     }
 
     #[test]
