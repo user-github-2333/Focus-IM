@@ -708,8 +708,7 @@ fn is_numbered_red_badge(pixels: &[u32], width: usize, dpi: usize, templates: &T
     let mut red = 0usize;
     let (mut x0, mut x1, mut y0, mut y1) = (width, 0usize, usize::MAX, 0usize);
     for (i, &p) in pixels.iter().enumerate() {
-        let [b, g, r, _] = p.to_le_bytes();
-        if r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 && g.abs_diff(b) < 65 {
+        if is_badge_red(p) {
             let (x, y) = (i % width, i / width);
             x0 = x0.min(x);
             x1 = x1.max(x);
@@ -898,6 +897,11 @@ pub(crate) unsafe fn find_row_badge(
     )
 }
 
+fn is_badge_red(p: u32) -> bool {
+    let [b, g, r, _] = p.to_le_bytes();
+    r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 && g.abs_diff(b) < 65
+}
+
 fn recognize_count(
     pixels: &[u32],
     stride: usize,
@@ -917,13 +921,34 @@ fn recognize_count(
     let iy1 = y1 - 1;
     let iw = ix1 - ix0 + 1;
     let ih = iy1 - iy0 + 1;
+    // 每行红色圆角边界的左右跨度：只有落在红色实心角标内部（左右均被红底包住）的亮像素
+    // 才是白色数字；圆角外/背景（如 QQ 效率模式浅色 #F5F5F5 底）不能计入，否则会被切出额外“字符”。
+    let mut row_span = vec![(usize::MAX, 0usize); bh];
+    for ry in 0..bh {
+        let row = (y0 + ry) * stride;
+        for x in x0..=x1 {
+            if is_badge_red(pixels[row + x]) {
+                let span = &mut row_span[ry];
+                span.0 = span.0.min(x);
+                span.1 = span.1.max(x);
+            }
+        }
+    }
 
     let mut mask = vec![0.0f32; iw * ih];
     let mut col_sum = vec![0.0f32; iw];
     let mut bright_px = 0usize;
     for y in 0..ih {
+        let (rl, rr) = row_span[iy0 + y - y0];
+        if rl == usize::MAX {
+            continue;
+        }
         for x in 0..iw {
-            let [b, g, r, _] = pixels[(iy0 + y) * stride + (ix0 + x)].to_le_bytes();
+            let ax = ix0 + x;
+            if ax < rl || ax > rr {
+                continue;
+            }
+            let [b, g, r, _] = pixels[(iy0 + y) * stride + ax].to_le_bytes();
             let v = g.min(b);
             if r > 170 && v >= 132 {
                 let a = ((v as f32 - 115.0) / 140.0).clamp(0.0, 1.0);
@@ -1008,9 +1033,8 @@ fn detect(pixels: &[u32], width: usize, dpi: usize, templates: &Templates) -> Op
     let (mut x0, mut x1, mut y0, mut y1) = (width, 0, usize::MAX, 0);
     let mut contrast = false;
     for (i, &p) in pixels.iter().enumerate() {
-        let [b, g, r, _] = p.to_le_bytes();
         contrast |= (pixels[0] & 0xffffff) != (p & 0xffffff);
-        if r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 && g.abs_diff(b) < 65 {
+        if is_badge_red(p) {
             let (x, y) = (i % width, i / width);
             x0 = x0.min(x);
             x1 = x1.max(x);
@@ -1285,4 +1309,131 @@ fn print_gate_isolates_pause_and_wait_by_hwnd() {
     drop(stuck_a);
     assert!(gate.pause_guard_for(A, Duration::from_millis(40)).is_drained());
     assert!(gate.pause_guard(Duration::from_millis(40)).is_drained());
+}
+
+#[cfg(test)]
+unsafe fn render_badge_for_test(text: &str, bg: u32) -> Vec<u32> {
+    let (w, h) = (56usize, 68usize);
+    let dc = CreateCompatibleDC(null_mut());
+    assert!(!dc.is_null());
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr = null_mut();
+    let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    assert!(!bmp.is_null());
+    let old_bmp = SelectObject(dc, bmp);
+    std::slice::from_raw_parts_mut(ptr.cast::<u32>(), w * h).fill(bg);
+    let bw = match text.chars().count() {
+        0 | 1 => 16,
+        2 => 23,
+        _ => 29,
+    };
+    let bh = 16;
+    let x0 = (w as i32 - bw) / 2;
+    let y0 = (h as i32 - bh) / 2;
+    let red = CreateSolidBrush(0x005151fa);
+    let old_brush = SelectObject(dc, red as _);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, x0, y0, x0 + bw, y0 + bh, 16, 16);
+    if !text.is_empty() {
+        let font = CreateFontW(-12, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
+        let old_font = SelectObject(dc, font as _);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0x00ffffff);
+        let mut r = RECT {
+            left: x0,
+            top: y0,
+            right: x0 + bw,
+            bottom: y0 + bh,
+        };
+        let u: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(
+            dc,
+            u.as_ptr(),
+            u.len() as i32,
+            &mut r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        SelectObject(dc, old_font);
+        DeleteObject(font as _);
+    }
+    GdiFlush();
+    let mut out = std::slice::from_raw_parts(ptr.cast::<u32>(), w * h).to_vec();
+    out[0] = bg.wrapping_add(0x050505);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(red as _);
+    SelectObject(dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    out
+}
+
+#[test]
+fn qq_light_background_badge_corners_not_misread() {
+    let templates = unsafe { Templates::build() };
+    // 真实 QQ 效率模式侧栏为浅色 #F5F5F5 底；微信既有用例为深色 #1f1f20 底。
+    // 红圆角外的浅色背景不能当成白色数字像素，否则单个「1」会被切出额外段并误判为多位数字。
+    let art = [
+        "      ...      ",
+        "    ........   ",
+        "  ...........  ",
+        "  ............ ",
+        " .....+#...... ",
+        " ....###.......",
+        ".....++#.......",
+        "......+#.......",
+        "......+#.......",
+        " .....+#.......",
+        " .....+#...... ",
+        "  ....+#...... ",
+        "  ...........  ",
+        "   .........   ",
+        "     .....     ",
+    ];
+    for bg in [0xf5f5f5u32, 0xffffffu32, 0x1f1f20u32] {
+        let (w, h) = (56usize, 68usize);
+        let mut buf = vec![bg; w * h];
+        buf[0] = bg.wrapping_add(0x050505);
+        for (dy, row) in art.iter().enumerate() {
+            for (dx, ch) in row.chars().enumerate() {
+                let px = match ch {
+                    '.' => 0xfa5151,
+                    '+' => 0xfca8a8,
+                    '#' => 0xffffff,
+                    _ => continue,
+                };
+                buf[(20 + dy) * w + (14 + dx)] = px;
+            }
+        }
+        assert_eq!(
+            detect(&buf, w, 96, &templates),
+            Some(Badge::Count(1)),
+            "single digit on bg {bg:#x} must stay 1"
+        );
+    }
+}
+
+#[test]
+fn light_background_multi_digits_plus_and_dot() {
+    let templates = unsafe { Templates::build() };
+    for bg in [0xf5f5f5u32, 0x1f1f20u32] {
+        let buf = unsafe { render_badge_for_test("1", bg) };
+        assert_eq!(detect(&buf, 56, 96, &templates), Some(Badge::Count(1)), "bg {bg:#x}");
+        let buf = unsafe { render_badge_for_test("12", bg) };
+        assert_eq!(detect(&buf, 56, 96, &templates), Some(Badge::Count(12)), "bg {bg:#x}");
+        let buf = unsafe { render_badge_for_test("99+", bg) };
+        assert_eq!(detect(&buf, 56, 96, &templates), Some(Badge::Count(100)), "bg {bg:#x}");
+        let buf = unsafe { render_badge_for_test("", bg) };
+        assert_eq!(detect(&buf, 56, 96, &templates), Some(Badge::Dot), "bg {bg:#x}");
+    }
 }

@@ -282,7 +282,9 @@ pub unsafe fn show_confirm(
     }
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut ConfirmState) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(owner, dlg, dark);
     EnableWindow(owner, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -296,6 +298,7 @@ pub unsafe fn show_confirm(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(owner);
     state.accepted
 }
@@ -309,6 +312,7 @@ struct SettingsState<'a> {
     done: bool,
     next: Option<SettingsAction>,
     canvas: Canvas,
+    scrim: ui::Scrim,
     on_action: &'a mut dyn FnMut(HWND, SettingsAction) -> SettingsSnap,
 }
 
@@ -659,6 +663,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
         ui::DIALOG_REFRESH => {
             st.snap = (st.on_action)(w, SettingsAction::Refresh);
             apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+            st.scrim.set_dark(st.snap.dark);
             if matches!(st.snap.update, updater::UpdateView::Applying { .. }) {
                 st.done = true;
                 PostMessageW(w, WM_NULL, 0, 0);
@@ -712,16 +717,19 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                 10 => {
                     st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::SYSTEM));
                     apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+                    st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
                 11 => {
                     st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::LIGHT));
                     apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+                    st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
                 12 => {
                     st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::DARK));
                     apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+                    st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
                 20 => {
@@ -823,6 +831,7 @@ pub unsafe fn show_settings(
         done: false,
         next: None,
         canvas,
+        scrim: ui::Scrim::none(),
         on_action,
     };
     let dlg = CreateWindowExW(
@@ -845,7 +854,9 @@ pub unsafe fn show_settings(
     on_hwnd(dlg);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut SettingsState<'_>) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    state.scrim = ui::Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    state.scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -859,8 +870,32 @@ pub unsafe fn show_settings(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    state.scrim = ui::Scrim::none();
     SetForegroundWindow(host);
     state.next
+}
+
+unsafe fn sync_dialog_size(w: HWND, width_dip: i32, height_dip: i32) {
+    let dpi = GetDpiForWindow(w).max(96) as i32;
+    let (dw, dh) = (scale(width_dip, dpi), scale(height_dip, dpi));
+    let mut wr = RECT::default();
+    if GetWindowRect(w, &mut wr) == 0 {
+        return;
+    }
+    if wr.right - wr.left == dw && wr.bottom - wr.top == dh {
+        return;
+    }
+    let (x, y) = clamp_to_monitor(
+        wr.left,
+        wr.top,
+        dw,
+        dh,
+        POINT {
+            x: (wr.left + wr.right) / 2,
+            y: (wr.top + wr.bottom) / 2,
+        },
+    );
+    SetWindowPos(w, null_mut(), x, y, dw, dh, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 // =========================================================================
@@ -870,13 +905,30 @@ struct ManageState<'a> {
     dark: bool,
     rows: Vec<ManageRow>,
     status: String,
+    qq_classic_count: usize,
     scroll: f32,
     hover: i32,
     busy: bool,
     done: bool,
     next: Option<ManageAction>,
     canvas: Canvas,
-    on_action: &'a mut dyn FnMut(ManageAction) -> (Vec<ManageRow>, String),
+    on_action: &'a mut dyn FnMut(ManageAction) -> (Vec<ManageRow>, String, usize),
+}
+
+pub(crate) fn manage_refresh_status(total: usize, qq_classic_count: usize) -> String {
+    if qq_classic_count > 0 {
+        format!("已刷新，共 {total} 个窗口（检测到 {qq_classic_count} 个 QQ 经典模式）")
+    } else {
+        format!("已刷新，共 {total} 个窗口")
+    }
+}
+
+fn manage_extra(qq_classic_count: usize) -> f32 {
+    if qq_classic_count > 0 { 62.0 } else { 0.0 }
+}
+
+fn manage_height_dip(qq_classic_count: usize) -> i32 {
+    if qq_classic_count > 0 { 520 } else { 458 }
 }
 
 // hit codes:
@@ -900,7 +952,8 @@ fn manage_hit(st: &ManageState<'_>, dx: f32, dy: f32) -> i32 {
             }
         }
     }
-    if (348.0..=378.0).contains(&dy) {
+    let extra = manage_extra(st.qq_classic_count);
+    if (348.0 + extra..=378.0 + extra).contains(&dy) {
         if (24.0..=114.0).contains(&dx) {
             return 2;
         }
@@ -908,7 +961,7 @@ fn manage_hit(st: &ManageState<'_>, dx: f32, dy: f32) -> i32 {
             return 3;
         }
     }
-    if (398.0..=436.0).contains(&dy) {
+    if (398.0 + extra..=436.0 + extra).contains(&dy) {
         if (154.0..=244.0).contains(&dx) {
             return 4;
         }
@@ -998,31 +1051,36 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
         }
     }
 
-    // 底部遮挡带防止列表文字溢出覆盖底部动作栏
+    // 底部遮挡带防止列表文字溢出覆盖底部提示条与动作栏
     st.canvas.fill([1.0, 336.0, cw - 2.0, ch - 337.0], 0.0, p.paper);
+    let extra = manage_extra(st.qq_classic_count);
+    if st.qq_classic_count > 0 {
+        st.canvas
+            .draw_qq_classic_banner([24.0, 344.0, cw - 48.0, 52.0], st.qq_classic_count, p);
+    }
     if st.hover == 2 {
-        st.canvas.fill([18.0, 348.0, 96.0, 30.0], 14.0, p.hover);
+        st.canvas.fill([18.0, 348.0 + extra, 96.0, 30.0], 14.0, p.hover);
     }
-    st.canvas.text("刷新列表", [24.0, 348.0, 84.0, 30.0], F_MENU, p.accent);
+    st.canvas.text("刷新列表", [24.0, 348.0 + extra, 84.0, 30.0], F_MENU, p.accent);
     if st.hover == 3 {
-        st.canvas.fill([296.0, 348.0, 84.0, 30.0], 14.0, p.hover);
+        st.canvas.fill([296.0, 348.0 + extra, 84.0, 30.0], 14.0, p.hover);
     }
-    st.canvas.text("添加账号", [304.0, 348.0, 72.0, 30.0], F_MENU, p.accent);
+    st.canvas.text("添加账号", [304.0, 348.0 + extra, 72.0, 30.0], F_MENU, p.accent);
 
     let pending: usize = st.rows.iter().filter(|r| !r.embedded).count();
     st.canvas.fill(
-        [154.0, 398.0, 90.0, 38.0],
+        [154.0, 398.0 + extra, 90.0, 38.0],
         19.0,
         if st.hover == 4 { p.hover } else { p.muted },
     );
-    st.canvas.text("返回设置", [154.0, 398.0, 90.0, 38.0], F_BTN, p.ink);
+    st.canvas.text("返回设置", [154.0, 398.0 + extra, 90.0, 38.0], F_BTN, p.ink);
     let ok_label = if pending > 0 {
         format!("一键接入 ({pending})")
     } else {
         "完成".to_owned()
     };
     st.canvas.fill(
-        [254.0, 398.0, 122.0, 38.0],
+        [254.0, 398.0 + extra, 122.0, 38.0],
         19.0,
         if st.busy {
             p.muted
@@ -1034,7 +1092,7 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
     );
     st.canvas.text(
         &ok_label,
-        [254.0, 398.0, 122.0, 38.0],
+        [254.0, 398.0 + extra, 122.0, 38.0],
         F_BTN,
         if st.busy { p.minor } else { p.on_accent },
     );
@@ -1061,9 +1119,11 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
             return 0;
         }
         ui::DIALOG_REFRESH => {
-            let (rows, status) = (st.on_action)(ManageAction::Refresh);
+            let (rows, status, qq_classic_count) = (st.on_action)(ManageAction::Refresh);
             st.rows = rows;
             st.status = status;
+            st.qq_classic_count = qq_classic_count;
+            sync_dialog_size(w, 400, manage_height_dip(st.qq_classic_count));
             InvalidateRect(w, null(), 0);
             return 0;
         }
@@ -1103,9 +1163,11 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
                     PostMessageW(w, WM_NULL, 0, 0);
                 }
                 2 => {
-                    let (rows, status) = (st.on_action)(ManageAction::Refresh);
+                    let (rows, status, qq_classic_count) = (st.on_action)(ManageAction::Refresh);
                     st.rows = rows;
                     st.status = status;
+                    st.qq_classic_count = qq_classic_count;
+                    sync_dialog_size(w, 400, manage_height_dip(st.qq_classic_count));
                     InvalidateRect(w, null(), 0);
                 }
                 3 => {
@@ -1132,10 +1194,13 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
                     } else {
                         st.busy = true;
                         InvalidateRect(w, null(), 0);
-                        let (rows, status) = (st.on_action)(ManageAction::AttachAll(ids));
+                        let (rows, status, qq_classic_count) =
+                            (st.on_action)(ManageAction::AttachAll(ids));
                         st.busy = false;
                         st.rows = rows;
                         st.status = status;
+                        st.qq_classic_count = qq_classic_count;
+                        sync_dialog_size(w, 400, manage_height_dip(st.qq_classic_count));
                         InvalidateRect(w, null(), 0);
                     }
                 }
@@ -1150,9 +1215,11 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
                         } else {
                             ManageAction::Attach(row.id)
                         };
-                        let (rows, status) = (st.on_action)(act);
+                        let (rows, status, qq_classic_count) = (st.on_action)(act);
                         st.rows = rows;
                         st.status = status;
+                        st.qq_classic_count = qq_classic_count;
+                        sync_dialog_size(w, 400, manage_height_dip(st.qq_classic_count));
                         InvalidateRect(w, null(), 0);
                     }
                 }
@@ -1180,8 +1247,9 @@ pub unsafe fn show_manage(
     dark: bool,
     rows: Vec<ManageRow>,
     status: String,
+    qq_classic_count: usize,
     on_open: impl FnOnce(HWND),
-    on_action: &mut dyn FnMut(ManageAction) -> (Vec<ManageRow>, String),
+    on_action: &mut dyn FnMut(ManageAction) -> (Vec<ManageRow>, String, usize),
 ) -> Option<ManageAction> {
     let Ok(canvas) = Canvas::new() else { return None };
     let module = GetModuleHandleW(null());
@@ -1195,7 +1263,7 @@ pub unsafe fn show_manage(
     };
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
-    let (dw, dh) = (scale(400, dpi), scale(458, dpi));
+    let (dw, dh) = (scale(400, dpi), scale(manage_height_dip(qq_classic_count), dpi));
     let mut hr = RECT::default();
     GetWindowRect(host, &mut hr);
     let (x, y) = clamp_to_monitor(
@@ -1212,6 +1280,7 @@ pub unsafe fn show_manage(
         dark,
         rows,
         status,
+        qq_classic_count,
         scroll: 0.0,
         hover: 0,
         busy: false,
@@ -1240,7 +1309,9 @@ pub unsafe fn show_manage(
     on_open(dlg);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut ManageState<'_>) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -1254,6 +1325,7 @@ pub unsafe fn show_manage(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(host);
     state.next
 }
@@ -1264,10 +1336,86 @@ pub unsafe fn show_manage(
 struct AddState<'a> {
     dark: bool,
     candidates: Vec<ManageRow>,
+    qq_classic_count: usize,
+    refresh_seq: u32,
+    feedback: Option<(String, bool)>,
     hover: i32,
     done: bool,
     canvas: Canvas,
-    on_action: &'a mut dyn FnMut(AddAction) -> (Vec<ManageRow>, bool),
+    on_action: &'a mut dyn FnMut(AddAction) -> (Vec<ManageRow>, usize, bool),
+}
+
+impl AddState<'_> {
+    fn sync_feedback(&mut self) {
+        if self.refresh_seq > 0 {
+            self.feedback = Some(add_refresh_feedback(
+                self.candidates.len(),
+                self.qq_classic_count,
+                self.refresh_seq,
+            ));
+        }
+    }
+}
+
+const ADD_TIP_Y: f32 = 206.0;
+const ADD_TIP_H: f32 = 28.0;
+const ADD_BANNER_H: f32 = 52.0;
+const ADD_TRAY_HINT: &str = "收起到系统托盘的微信/QQ 无法识别，请先打开主窗口";
+
+fn add_banner_h(qq_classic_count: usize) -> f32 {
+    if qq_classic_count > 0 {
+        ADD_BANNER_H
+    } else {
+        ADD_TIP_H
+    }
+}
+
+fn add_section_y(qq_classic_count: usize) -> f32 {
+    ADD_TIP_Y + add_banner_h(qq_classic_count) + 12.0
+}
+
+fn add_tray_hint_y(qq_classic_count: usize) -> f32 {
+    add_section_y(qq_classic_count) + 22.0
+}
+
+fn add_list_y(qq_classic_count: usize) -> f32 {
+    add_tray_hint_y(qq_classic_count) + 24.0
+}
+
+fn add_status_y(qq_classic_count: usize) -> f32 {
+    add_list_y(qq_classic_count) + 160.0
+}
+
+fn add_footer_y(qq_classic_count: usize) -> f32 {
+    add_status_y(qq_classic_count) + 26.0
+}
+
+fn add_height_dip(qq_classic_count: usize) -> i32 {
+    (add_footer_y(qq_classic_count) + 38.0 + 20.0) as i32
+}
+
+fn add_refresh_feedback(
+    candidates: usize,
+    qq_classic_count: usize,
+    refresh_seq: u32,
+) -> (String, bool) {
+    let prefix = if refresh_seq > 1 {
+        format!("已刷新({refresh_seq})")
+    } else {
+        "已刷新".to_owned()
+    };
+    if qq_classic_count > 0 {
+        let msg = if candidates > 0 {
+            format!("{prefix}：待接入 {candidates} 个，另有 {qq_classic_count} 个 QQ 经典模式")
+        } else {
+            format!("{prefix}：检测到 {qq_classic_count} 个 QQ 经典模式，请切换「效率模式」")
+        };
+        (msg, true)
+    } else if candidates > 0 {
+        (format!("{prefix}，发现 {candidates} 个待接入窗口"), false)
+    } else {
+        (format!("{prefix}，暂未发现窗口（请确认未隐藏到托盘）"), false)
+    }
 }
 
 // 添加账号弹窗基准宽度（DIP），四张平台卡片横排。
@@ -1277,7 +1425,7 @@ const ADD_CARD_X: [f32; 4] = [24.0, 136.0, 248.0, 360.0];
 
 // 1=close, 2=launch wechat, 3=launch qq, 6=launch feishu, 7=launch dingtalk,
 // 4=refresh, 5=done, 100+i*2=attach, 100+i*2+1=locate
-fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
+fn add_hit_raw(candidates_len: usize, qq_classic_count: usize, dx: f32, dy: f32) -> i32 {
     if (ADD_W - 48.0..=ADD_W - 16.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
         return 1;
     }
@@ -1293,8 +1441,9 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
             }
         }
     }
-    for (i, _) in st.candidates.iter().take(3).enumerate() {
-        let y = 238.0 + i as f32 * 52.0;
+    let list_y = add_list_y(qq_classic_count);
+    for i in 0..candidates_len.min(3) {
+        let y = list_y + i as f32 * 52.0;
         if dy >= y && dy < y + 52.0 {
             if (392.0..=456.0).contains(&dx) && (y + 10.0..=y + 42.0).contains(&dy) {
                 return 100 + (i as i32) * 2;
@@ -1304,7 +1453,8 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
             }
         }
     }
-    if (404.0..=442.0).contains(&dy) {
+    let footer_y = add_footer_y(qq_classic_count);
+    if (footer_y..=footer_y + 38.0).contains(&dy) {
         if (24.0..=114.0).contains(&dx) {
             return 4;
         }
@@ -1313,6 +1463,10 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
         }
     }
     0
+}
+
+fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
+    add_hit_raw(st.candidates.len(), st.qq_classic_count, dx, dy)
 }
 
 unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
@@ -1351,17 +1505,42 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         st.canvas.text(label, [x, 156.0, ADD_CARD_W, 24.0], F_BTN, p.ink);
     }
 
-    st.canvas.text("已发现的独立窗口", [24.0, 212.0, 240.0, 20.0], F_MENU, p.ink);
+    // 双层互斥提示：无经典模式时展示轻量常驻行，检出经典模式时同位展开为黄色引导横幅。
+    if st.qq_classic_count > 0 {
+        st.canvas.draw_qq_classic_banner(
+            [24.0, ADD_TIP_Y, cw - 48.0, ADD_BANNER_H],
+            st.qq_classic_count,
+            p,
+        );
+    } else {
+        st.canvas
+            .draw_qq_efficiency_tip([24.0, ADD_TIP_Y, cw - 48.0, ADD_TIP_H], p);
+    }
+
+    let section_y = add_section_y(st.qq_classic_count);
+    let tray_hint_y = add_tray_hint_y(st.qq_classic_count);
+    let list_y = add_list_y(st.qq_classic_count);
+    let status_y = add_status_y(st.qq_classic_count);
+    let footer_y = add_footer_y(st.qq_classic_count);
+
+    st.canvas.text("已发现的独立窗口", [24.0, section_y, 240.0, 20.0], F_MENU, p.ink);
+    let tray_hint_fg = if p.high_contrast { p.ink } else { p.minor };
+    st.canvas.text(
+        ADD_TRAY_HINT,
+        [24.0, tray_hint_y, cw - 48.0, 18.0],
+        F_SUB,
+        tray_hint_fg,
+    );
     if st.candidates.is_empty() {
         st.canvas.text(
             "暂无待接入窗口，登录后点下方「刷新发现」。",
-            [24.0, 272.0, cw - 48.0, 24.0],
+            [24.0, list_y + 64.0, cw - 48.0, 24.0],
             F_SUB_C,
             p.minor,
         );
     } else {
         for (i, row) in st.candidates.iter().take(3).enumerate() {
-            let y = 238.0 + i as f32 * 52.0;
+            let y = list_y + i as f32 * 52.0;
             st.canvas
                 .draw_platform_badge(24.0, y + 12.0, 26.0, row.kind, row.label);
             st.canvas.text(&row.name, [58.0, y + 6.0, 250.0, 22.0], F_ACC, p.ink);
@@ -1381,13 +1560,26 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         }
     }
 
-    if st.hover == 4 {
-        st.canvas.fill([18.0, 404.0, 96.0, 38.0], 19.0, p.hover);
+    if let Some((msg, is_warn)) = &st.feedback {
+        let fg = if *is_warn {
+            ui::qq_classic_warn_fg(p)
+        } else if !st.candidates.is_empty() {
+            p.accent
+        } else if p.high_contrast {
+            p.ink
+        } else {
+            p.minor
+        };
+        st.canvas.text(msg, [24.0, status_y, cw - 48.0, 20.0], F_SUB, fg);
     }
-    st.canvas.text("刷新发现", [24.0, 404.0, 84.0, 38.0], F_MENU, p.accent);
+
+    if st.hover == 4 {
+        st.canvas.fill([18.0, footer_y, 96.0, 38.0], 19.0, p.hover);
+    }
+    st.canvas.text("刷新发现", [24.0, footer_y, 84.0, 38.0], F_MENU, p.accent);
     let done_x = cw - 108.0;
-    st.canvas.fill([done_x, 404.0, 84.0, 38.0], 19.0, if st.hover == 5 { p.hover } else { p.muted });
-    st.canvas.text("完成", [done_x, 404.0, 84.0, 38.0], F_BTN, p.ink);
+    st.canvas.fill([done_x, footer_y, 84.0, 38.0], 19.0, if st.hover == 5 { p.hover } else { p.muted });
+    st.canvas.text("完成", [done_x, footer_y, 84.0, 38.0], F_BTN, p.ink);
     st.canvas.finish(w);
 }
 
@@ -1411,8 +1603,11 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
             return 0;
         }
         ui::DIALOG_REFRESH => {
-            let (rows, _) = (st.on_action)(AddAction::Refresh);
+            let (rows, qq_classic_count, _) = (st.on_action)(AddAction::Refresh);
             st.candidates = rows;
+            st.qq_classic_count = qq_classic_count;
+            st.sync_feedback();
+            sync_dialog_size(w, ADD_W as i32, add_height_dip(st.qq_classic_count));
             InvalidateRect(w, null(), 0);
             return 0;
         }
@@ -1441,12 +1636,16 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                     PostMessageW(w, WM_NULL, 0, 0);
                 }
                 2 => {
-                    let (rows, close) = (st.on_action)(AddAction::Launch(Kind::WeChat));
+                    let (rows, qq_classic_count, close) =
+                        (st.on_action)(AddAction::Launch(Kind::WeChat));
                     st.candidates = rows;
+                    st.qq_classic_count = qq_classic_count;
                     if close {
                         st.done = true;
                         PostMessageW(w, WM_NULL, 0, 0);
                     } else {
+                        st.sync_feedback();
+                        sync_dialog_size(w, ADD_W as i32, add_height_dip(st.qq_classic_count));
                         InvalidateRect(w, null(), 0);
                     }
                 }
@@ -1456,18 +1655,26 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                         6 => Kind::Feishu,
                         _ => Kind::DingTalk,
                     };
-                    let (rows, close) = (st.on_action)(AddAction::Launch(kind));
+                    let (rows, qq_classic_count, close) =
+                        (st.on_action)(AddAction::Launch(kind));
                     st.candidates = rows;
+                    st.qq_classic_count = qq_classic_count;
                     if close {
                         st.done = true;
                         PostMessageW(w, WM_NULL, 0, 0);
                     } else {
+                        st.sync_feedback();
+                        sync_dialog_size(w, ADD_W as i32, add_height_dip(st.qq_classic_count));
                         InvalidateRect(w, null(), 0);
                     }
                 }
                 4 => {
-                    let (rows, _) = (st.on_action)(AddAction::Refresh);
+                    let (rows, qq_classic_count, _) = (st.on_action)(AddAction::Refresh);
                     st.candidates = rows;
+                    st.qq_classic_count = qq_classic_count;
+                    st.refresh_seq = st.refresh_seq.saturating_add(1);
+                    st.sync_feedback();
+                    sync_dialog_size(w, ADD_W as i32, add_height_dip(st.qq_classic_count));
                     InvalidateRect(w, null(), 0);
                 }
                 h if h >= 100 => {
@@ -1479,12 +1686,15 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                         } else {
                             AddAction::Attach(row.id)
                         };
-                        let (rows, close) = (st.on_action)(act);
+                        let (rows, qq_classic_count, close) = (st.on_action)(act);
                         st.candidates = rows;
+                        st.qq_classic_count = qq_classic_count;
                         if close {
                             st.done = true;
                             PostMessageW(w, WM_NULL, 0, 0);
                         } else {
+                            st.sync_feedback();
+                            sync_dialog_size(w, ADD_W as i32, add_height_dip(st.qq_classic_count));
                             InvalidateRect(w, null(), 0);
                         }
                     }
@@ -1512,8 +1722,9 @@ pub unsafe fn show_add(
     host: HWND,
     dark: bool,
     candidates: Vec<ManageRow>,
+    qq_classic_count: usize,
     on_open: impl FnOnce(HWND),
-    on_action: &mut dyn FnMut(AddAction) -> (Vec<ManageRow>, bool),
+    on_action: &mut dyn FnMut(AddAction) -> (Vec<ManageRow>, usize, bool),
 ) {
     let Ok(canvas) = Canvas::new() else { return };
     let module = GetModuleHandleW(null());
@@ -1527,7 +1738,10 @@ pub unsafe fn show_add(
     };
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
-    let (dw, dh) = (scale(ADD_W as i32, dpi), scale(462, dpi));
+    let (dw, dh) = (
+        scale(ADD_W as i32, dpi),
+        scale(add_height_dip(qq_classic_count), dpi),
+    );
     let mut hr = RECT::default();
     GetWindowRect(host, &mut hr);
     let (x, y) = clamp_to_monitor(
@@ -1543,6 +1757,9 @@ pub unsafe fn show_add(
     let mut state = AddState {
         dark,
         candidates,
+        qq_classic_count,
+        refresh_seq: 0,
+        feedback: None,
         hover: 0,
         done: false,
         canvas,
@@ -1568,7 +1785,9 @@ pub unsafe fn show_add(
     on_open(dlg);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut AddState<'_>) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -1582,6 +1801,7 @@ pub unsafe fn show_add(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(host);
 }
 
@@ -1779,7 +1999,9 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     }
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut ShortcutsState) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -1793,6 +2015,97 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(host);
     state.back_to_settings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_dialog_layout_and_hit_coordinates() {
+        assert_eq!(add_height_dip(0), 536);
+        assert_eq!(add_height_dip(1), 560);
+        assert_eq!(add_height_dip(3), 560);
+        assert_eq!(add_footer_y(0), 478.0);
+        assert_eq!(add_footer_y(1), 502.0);
+        assert!(add_tray_hint_y(0) >= add_section_y(0) + 20.0);
+        assert!(add_list_y(0) >= add_tray_hint_y(0) + 18.0);
+        assert_eq!(add_tray_hint_y(1) - add_tray_hint_y(0), 24.0);
+
+        // 公共上部按钮
+        assert_eq!(add_hit_raw(0, 0, 368.0, 34.0), 1);
+        assert_eq!(add_hit_raw(0, 0, 100.0, 140.0), 2);
+        assert_eq!(add_hit_raw(0, 0, 290.0, 140.0), 3);
+
+        // qq_classic_count == 0：候选列表与底栏命中
+        let y0 = add_list_y(0);
+        assert_eq!(add_hit_raw(3, 0, 340.0, y0 + 20.0), 100);
+        assert_eq!(add_hit_raw(3, 0, 270.0, y0 + 20.0), 101);
+        assert_eq!(add_hit_raw(3, 0, 340.0, y0 + 52.0 * 2.0 + 20.0), 104);
+        assert_eq!(add_hit_raw(3, 0, 60.0, add_footer_y(0) + 18.0), 4);
+        assert_eq!(add_hit_raw(3, 0, 330.0, add_footer_y(0) + 18.0), 5);
+        // 常驻托盘提示行与状态行区域不误触按钮
+        assert_eq!(add_hit_raw(3, 0, 60.0, add_tray_hint_y(0) + 9.0), 0);
+        assert_eq!(add_hit_raw(3, 0, 60.0, add_status_y(0) + 10.0), 0);
+
+        // qq_classic_count > 0：横幅展开后下移 24 DIP，旧底栏坐标不再命中
+        let y1 = add_list_y(1);
+        assert_eq!(y1 - y0, 24.0);
+        assert_eq!(add_hit_raw(2, 1, 340.0, y1 + 20.0), 100);
+        assert_eq!(add_hit_raw(2, 1, 270.0, y1 + 52.0 + 20.0), 103);
+        assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(1) + 18.0), 4);
+        assert_eq!(add_hit_raw(2, 1, 330.0, add_footer_y(1) + 18.0), 5);
+        assert_eq!(add_hit_raw(2, 1, 60.0, add_tray_hint_y(1) + 9.0), 0);
+        assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(0) + 10.0), 0);
+    }
+
+    #[test]
+    fn add_and_manage_feedback_texts_fit_dialog_width() {
+        let (none1, warn0) = add_refresh_feedback(0, 0, 1);
+        let (none2, _) = add_refresh_feedback(0, 0, 2);
+        assert!(!warn0);
+        assert_eq!(none1, "已刷新，暂未发现窗口（请确认未隐藏到托盘）");
+        assert!(none2.contains("托盘"));
+        assert_ne!(none1, none2, "repeated refresh must visibly update feedback");
+
+        let (found1, warn_found) = add_refresh_feedback(3, 0, 1);
+        assert!(!warn_found);
+        assert!(found1.contains("3"));
+
+        let (classic_only, warn_c1) = add_refresh_feedback(0, 2, 1);
+        assert!(warn_c1);
+        assert!(classic_only.contains("2") && classic_only.contains("效率模式"));
+
+        let (classic_both, warn_c2) = add_refresh_feedback(3, 2, 2);
+        assert!(warn_c2);
+        assert!(classic_both.contains("3") && classic_both.contains("2"));
+
+        unsafe {
+            let canvas = Canvas::new().expect("Canvas::new");
+            let cases = [
+                ADD_TRAY_HINT.to_owned(),
+                add_refresh_feedback(0, 0, 1).0,
+                add_refresh_feedback(0, 0, 99).0,
+                add_refresh_feedback(99, 0, 99).0,
+                add_refresh_feedback(0, 99, 1).0,
+                add_refresh_feedback(0, 99, 99).0,
+                add_refresh_feedback(99, 99, 1).0,
+                add_refresh_feedback(99, 99, 99).0,
+                manage_refresh_status(99, 0),
+                manage_refresh_status(99, 99),
+            ];
+            // 400 DIP 弹窗内左右各 24 DIP 边距 -> 文本区宽 352 DIP
+            for text in cases {
+                let w = canvas.measure_text(&text, F_SUB);
+                println!("dialog F_SUB width: {w:.2} / 352.0 DIP | {text}");
+                assert!(
+                    w <= 352.0,
+                    "dialog status text too wide for 400 DIP dialog ({w} > 352): {text}"
+                );
+            }
+        }
+    }
 }

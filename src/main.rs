@@ -260,6 +260,7 @@ impl Drop for Render {
 struct App {
     host: HWND,
     clients: Vec<Client>,
+    qq_classic_count: usize,
     active_id: Option<u64>,
     focused_id: Option<u64>,
     only_unread: bool,
@@ -335,15 +336,17 @@ unsafe fn alert(w: HWND, s: &str) {
 impl App {
     unsafe fn new(
         host: HWND,
-        canvas: ui::Canvas,
+        mut canvas: ui::Canvas,
         settings: Settings,
         startup_args: updater::StartupArgs,
     ) -> Self {
         let dark = settings.dark();
         client::set_pane_theme(dark);
         let collapsed = settings.collapsed;
+        let glass = desktop::title_style(host, dark, canvas.is_dcomp_active());
+        client::set_pane_glass(glass);
+        canvas.set_glass_host(glass);
         RENDER.with(|cell| *cell.borrow_mut() = Some(Render::new(dark, collapsed, canvas)));
-        desktop::title_style(host, dark);
         RegisterShellHookWindow(host);
         let pulse = notify::Pulse::new();
         let taskbar_badge = notify::TaskbarBadge::new();
@@ -358,6 +361,7 @@ impl App {
         Self {
             host,
             clients: vec![],
+            qq_classic_count: 0,
             active_id: None,
             focused_id: None,
             only_unread: false,
@@ -1079,6 +1083,7 @@ impl App {
             text_alpha: self.text_alpha,
             reduced_motion: ui::reduced_motion(),
             update_available: self.has_available_update(),
+            qq_classic_count: self.qq_classic_count,
         };
         let active_idx = self.active_index().map_or(-1, |i| i as isize);
         let focused_vis = self
@@ -1103,9 +1108,27 @@ impl App {
         });
     }
 
+    unsafe fn invalidate_host(&self) {
+        if self.current().is_some_and(|c| c.embedded.is_some()) {
+            let area = ui::embed_area(self.host, self.settings.collapsed);
+            InvalidateRect(
+                self.host,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: area.left,
+                    bottom: area.bottom,
+                },
+                0,
+            );
+        } else {
+            InvalidateRect(self.host, null(), 0);
+        }
+    }
+
     unsafe fn redraw_host(&mut self) {
         self.sync_render();
-        InvalidateRect(self.host, null(), 0);
+        self.invalidate_host();
     }
 
     unsafe fn save_window_rect(&mut self) {
@@ -1241,10 +1264,15 @@ impl App {
         } else {
             "Focus Window".into()
         };
-        SetWindowTextW(self.host, wide(&title).as_ptr());
+        let wanted = wide(&title);
+        let mut cur = [0u16; 128];
+        let len = GetWindowTextW(self.host, cur.as_mut_ptr(), cur.len() as i32) as usize;
+        if cur[..len] != wanted[..wanted.len().saturating_sub(1)] {
+            SetWindowTextW(self.host, wanted.as_ptr());
+        }
         self.taskbar_badge.sync(self.host, self.total_unread());
         self.update_tray();
-        InvalidateRect(self.host, null(), 0);
+        self.invalidate_host();
     }
 
     unsafe fn refresh_list(&mut self) {
@@ -1282,7 +1310,28 @@ impl App {
         let mut probe_parked = false;
         let area = ui::embed_area(self.host, self.settings.collapsed);
         let active_idx = self.active_index();
+        // 先迁回并贴合显示活动窗，再停靠其余窗口，避免短暂暴露主窗 DComp 底色或标脏右侧客户区。
+        if live {
+            if let Some(a) = active_idx {
+                let c = &mut self.clients[a];
+                if c.embedded.is_some() && c.valid() && !c.hidden_by_close() {
+                    match c.sync_surface(self.host, true, true, area) {
+                        client::SurfaceSync::Restored => {
+                            outcome.restored = true;
+                            if !self.resizing {
+                                c.place(area, true, true, false, true);
+                            }
+                        }
+                        client::SurfaceSync::Deferred => outcome.deferred = true,
+                        client::SurfaceSync::Unchanged => {}
+                    }
+                }
+            }
+        }
         for (i, c) in self.clients.iter_mut().enumerate() {
+            if live && active_idx == Some(i) {
+                continue;
+            }
             if c.embedded.is_some() && c.valid() && !c.hidden_by_close() {
                 let was_parked = c.parked();
                 match c.sync_surface(self.host, live, active_idx == Some(i), area) {
@@ -1360,21 +1409,7 @@ impl App {
         }
         let area = ui::embed_area(self.host, self.settings.collapsed);
         self.position_clients(area, reorder);
-        if self.current().is_some_and(|c| c.embedded.is_some()) {
-            // 有已嵌入活动客户端时仅刷新左侧悬浮栏，避免整窗重绘引发客户端闪屏。
-            InvalidateRect(
-                self.host,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: area.left,
-                    bottom: area.bottom,
-                },
-                0,
-            );
-        } else {
-            InvalidateRect(self.host, null(), 0);
-        }
+        self.invalidate_host();
         sync.restored
     }
 
@@ -1478,6 +1513,48 @@ impl App {
                 self.show_toast(msg);
             }
         }
+    }
+
+    fn embedded_qq_pids(&self) -> Vec<u32> {
+        self.clients
+            .iter()
+            .filter(|c| c.kind == Kind::Qq && c.embedded.is_some())
+            .map(|c| c.pid)
+            .collect()
+    }
+
+    unsafe fn detach_classic_clients(&mut self) -> bool {
+        let mut i = self.clients.len();
+        let mut detached = 0usize;
+        while i > 0 {
+            i -= 1;
+            if self.clients[i].classic_mode_while_embedded()
+                && self.clients[i].detach_classic(&mut self.taskbar_badge)
+            {
+                let c = self.clients.remove(i);
+                self.tray_flash.forget(c.number);
+                self.native_click.forget(c.number);
+                if self.active_id == Some(c.id) {
+                    self.active_id = None;
+                }
+                if self.focused_id == Some(c.id) {
+                    self.focused_id = None;
+                }
+                detached += 1;
+            }
+        }
+        if detached == 0 {
+            return false;
+        }
+        self.qq_classic_count = client::discover_qq_classic_count(&self.embedded_qq_pids());
+        self.refresh_list();
+        self.layout();
+        let dlg = ACTIVE_DLG.get();
+        if !dlg.is_null() && IsWindow(dlg) != 0 {
+            PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
+        }
+        self.show_toast(ui::qq_classic_toast_text(self.qq_classic_count.max(1)));
+        true
     }
 
     unsafe fn try_detach_closed_client(&mut self, i: usize) -> bool {
@@ -1684,24 +1761,30 @@ impl App {
             if !pair_drained {
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
-                let area = ui::embed_area(self.host, self.settings.collapsed);
-                InvalidateRect(
-                    self.host,
-                    &RECT {
-                        left: 0,
-                        top: 0,
-                        right: area.left,
-                        bottom: area.bottom,
-                    },
-                    0,
-                );
+                self.invalidate_host();
                 self.schedule_fit_retry(true);
                 return;
             }
             self.deferred_work = None;
             let live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
             let area = ui::embed_area(self.host, self.settings.collapsed);
-            let mut pair_deferred = false;
+            // 先迁回并贴合显示新窗盖住旧窗，再移走旧窗离屏，避免露出 DComp 主窗底色或触发右侧标脏。
+            if self.clients[i].embedded.is_some()
+                && self.clients[i].valid()
+                && !self.clients[i].hidden_by_close()
+                && matches!(
+                    self.clients[i].sync_surface(self.host, live, true, area),
+                    client::SurfaceSync::Deferred
+                )
+            {
+                self.deferred_work = Some(DeferredWork::Switch { activate });
+                self.sync_render();
+                self.invalidate_host();
+                self.schedule_fit_retry(true);
+                return;
+            }
+            self.clients[i].place(area, true, true, false, true);
+            let mut old_deferred = false;
             if let Some(p) = prev_idx {
                 if p != i
                     && self.clients[p].embedded.is_some()
@@ -1712,47 +1795,20 @@ impl App {
                         client::SurfaceSync::Deferred
                     )
                 {
-                    pair_deferred = true;
+                    old_deferred = true;
                 }
             }
-            if self.clients[i].embedded.is_some()
-                && self.clients[i].valid()
-                && !self.clients[i].hidden_by_close()
-                && matches!(
-                    self.clients[i].sync_surface(self.host, live, true, area),
-                    client::SurfaceSync::Deferred
-                )
-            {
-                pair_deferred = true;
+            for (idx, c) in self.clients.iter().enumerate() {
+                if idx != i {
+                    c.place(area, false, true, false, true);
+                }
             }
-            if pair_deferred {
-                self.deferred_work = Some(DeferredWork::Switch { activate });
-                self.sync_render();
-                InvalidateRect(
-                    self.host,
-                    &RECT {
-                        left: 0,
-                        top: 0,
-                        right: area.left,
-                        bottom: area.bottom,
-                    },
-                    0,
-                );
-                self.schedule_fit_retry(true);
-                return;
+            if old_deferred {
+                self.deferred_work = Some(DeferredWork::SyncOnly);
             }
-            self.position_clients(area, true);
+            self.schedule_fit_retry(true);
             // 只重绘左侧悬浮栏区域，绝不闪右侧已嵌入客户端。
-            InvalidateRect(
-                self.host,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: area.left,
-                    bottom: area.bottom,
-                },
-                0,
-            );
+            self.invalidate_host();
         } else if !already_laid_out {
             let pause = badge::pause_guard_for(
                 self.clients[i].hwnd as usize,
@@ -1860,10 +1916,11 @@ impl App {
         self.focus_current_client(false);
     }
 
-    unsafe fn scan(&mut self) {
+    unsafe fn scan(&mut self) -> usize {
         if self.resizing || self.drag_start.is_some() {
-            return;
+            return 0;
         }
+        self.detach_classic_clients();
         let before = self.current().map(|c| c.hwnd);
         let n = self.clients.len();
         self.clients.retain_mut(|c| {
@@ -1882,6 +1939,7 @@ impl App {
         let reattach = std::mem::take(&mut self.pending_reattach);
         let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
         let mut changed = self.clients.len() != n;
+        let mut added = 0usize;
         for mut c in client::discover() {
             if self.clients.iter().any(|old| old.hwnd == c.hwnd) {
                 continue;
@@ -1897,7 +1955,11 @@ impl App {
             }
             self.clients.push(c);
             changed = true;
+            added += 1;
         }
+        let qq_classic_count = client::discover_qq_classic_count(&self.embedded_qq_pids());
+        let classic_changed = qq_classic_count != self.qq_classic_count;
+        self.qq_classic_count = qq_classic_count;
         if changed {
             self.clients
                 .sort_by_key(|c| (self.settings.rank(c), c.start_time, c.pid, c.hwnd));
@@ -1922,8 +1984,22 @@ impl App {
             if !dlg.is_null() && IsWindow(dlg) != 0 {
                 PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
             }
+        } else if classic_changed {
+            self.redraw_host();
+            let dlg = ACTIVE_DLG.get();
+            if !dlg.is_null() && IsWindow(dlg) != 0 {
+                PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
+            }
         }
         self.probe_accounts();
+        added
+    }
+
+    unsafe fn manual_scan(&mut self) {
+        let added = self.scan();
+        if added == 0 && self.qq_classic_count > 0 {
+            self.show_toast(ui::qq_classic_toast_text(self.qq_classic_count));
+        }
     }
 
     unsafe fn probe_accounts(&mut self) {
@@ -2207,6 +2283,9 @@ impl App {
 
     unsafe fn sample(&mut self) {
         if self.resizing || self.clients.is_empty() {
+            return;
+        }
+        if self.detach_classic_clients() {
             return;
         }
         let host_live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
@@ -3014,7 +3093,21 @@ impl App {
     unsafe fn theme(&mut self) {
         self.dark = self.settings.dark();
         client::set_pane_theme(self.dark);
-        desktop::title_style(self.host, self.dark);
+        let dcomp_active = RENDER.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|s| s.as_ref().map(|r| r.canvas.is_dcomp_active()))
+                .unwrap_or(false)
+        });
+        let glass = desktop::title_style(self.host, self.dark, dcomp_active);
+        client::set_pane_glass(glass);
+        RENDER.with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if let Some(r) = s.as_mut() {
+                    r.canvas.set_glass_host(glass);
+                }
+            }
+        });
         if self.tray_popup.is_visible() {
             let unread = self.unread_items();
             self.tray_popup.update_items(self.host, self.dark, unread);
@@ -3082,7 +3175,7 @@ impl App {
                 if self.current().is_some() {
                     self.dock_all();
                 } else {
-                    self.scan();
+                    self.manual_scan();
                 }
             }
             ui::Hit::HeroLink => {
@@ -3100,7 +3193,7 @@ impl App {
             ui::TOGGLE_SIDE => self.toggle_sidebar(),
             ui::DOCK_ALL => self.dock_all(),
             ui::LAUNCH => self.queue_modal(PendingModal::AddDialog),
-            ui::SCAN => self.scan(),
+            ui::SCAN => self.manual_scan(),
             ui::MENU => self.queue_modal(PendingModal::SettingsDialog),
             ui::MANAGE_WINDOWS => self.queue_modal(PendingModal::ManageDialog),
             ui::SHORTCUTS => self.queue_modal(PendingModal::ShortcutsDialog),
@@ -3307,7 +3400,7 @@ impl App {
                 false
             }
             VK_F5 => {
-                self.scan();
+                self.manual_scan();
                 true
             }
             VK_F10 if shift => {
@@ -3382,6 +3475,19 @@ impl App {
                     7 => vis
                         .get(lp as usize)
                         .map_or(0, |&i| self.clients[i].hwnd as isize),
+                    8 => RENDER.with(|c| {
+                        c.try_borrow()
+                            .ok()
+                            .and_then(|s| s.as_ref().map(|r| r.canvas.is_dcomp_active() as isize))
+                            .unwrap_or(0)
+                    }),
+                    9 => self.qq_classic_count as isize,
+                    10 => RENDER.with(|c| {
+                        c.try_borrow()
+                            .ok()
+                            .and_then(|s| s.as_ref().map(|r| r.canvas.is_glass_host() as isize))
+                            .unwrap_or(0)
+                    }),
                     _ => 0,
                 };
                 return Some(res);
@@ -3678,7 +3784,9 @@ impl App {
                 }
                 return None;
             }
-            WM_TIMER if wp == SCAN_TIMER => self.scan(),
+            WM_TIMER if wp == SCAN_TIMER => {
+                self.scan();
+            }
             WM_TIMER if wp == BADGE_TIMER => {
                 self.expire_toast_if_due();
                 self.sample();
@@ -3868,6 +3976,14 @@ impl App {
                 return None;
             }
             WM_DISPLAYCHANGE => {
+                RENDER.with(|cell| {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        if let Some(r) = s.as_mut() {
+                            r.canvas.mark_dcomp_monitor_dirty();
+                        }
+                    }
+                });
+                InvalidateRect(w, null(), 0);
                 PostMessageW(w, RESIZE, 0, 0);
                 return None;
             }
@@ -3891,10 +4007,17 @@ impl App {
                     r.bottom - r.top,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
+                RENDER.with(|cell| {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        if let Some(r) = s.as_mut() {
+                            r.canvas.mark_dcomp_monitor_dirty();
+                        }
+                    }
+                });
                 self.layout_inner(false);
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED => self.theme(),
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
             WM_CLOSE => {
                 KillTimer(w, FAST_BADGE_TIMER);
                 KillTimer(w, FIT_TIMER);
@@ -4084,13 +4207,17 @@ unsafe fn run_pending_modal(host: HWND) {
         let unread_items = app.unread_items();
         let only_unread = app.only_unread;
         let settings_snap = app.settings_snap(None);
-        let manage_init = (app.manage_rows(), app.manage_summary());
+        if matches!(modal, PendingModal::AddDialog) {
+            app.scan();
+        }
+        let manage_init = (app.manage_rows(), app.manage_summary(), app.qq_classic_count);
         let rename_init = match &modal {
             PendingModal::RenameAccount(cid) => app.index_of(*cid).map(|i| {
                 let c = &app.clients[i];
                 let tone = c.tone.unwrap_or_else(|| c.number.saturating_sub(1)) % ui::TONES.len();
                 (
                     c.note.clone(),
+                    c.name().to_owned(),
                     tone,
                     c.badge_mode,
                     c.account_avatar.is_some(),
@@ -4314,19 +4441,23 @@ unsafe fn run_pending_modal(host: HWND) {
                 dark,
                 manage_init.0,
                 manage_init.1,
+                manage_init.2,
                 |dlg| ACTIVE_DLG.set(dlg),
                 &mut |act| {
                     APP.with(|cell| {
                         let Ok(mut state) = cell.try_borrow_mut() else {
-                            return (vec![], String::new());
+                            return (vec![], String::new(), 0);
                         };
                         let Some(app) = state.as_mut() else {
-                            return (vec![], String::new());
+                            return (vec![], String::new(), 0);
                         };
                         let status = match act {
                             dialogs::ManageAction::Refresh => {
                                 app.scan();
-                                format!("已刷新，共 {} 个窗口", app.clients.len())
+                                dialogs::manage_refresh_status(
+                                    app.clients.len(),
+                                    app.qq_classic_count,
+                                )
                             }
                             dialogs::ManageAction::Attach(cid) => {
                                 if app.index_of(cid).is_none() {
@@ -4364,7 +4495,7 @@ unsafe fn run_pending_modal(host: HWND) {
                             }
                             _ => app.manage_summary(),
                         };
-                        (app.manage_rows(), status)
+                        (app.manage_rows(), status, app.qq_classic_count)
                     })
                 },
             );
@@ -4383,24 +4514,51 @@ unsafe fn run_pending_modal(host: HWND) {
                 .into_iter()
                 .filter(|r| !r.embedded)
                 .collect();
-            dialogs::show_add(host, dark, candidates, |dlg| ACTIVE_DLG.set(dlg), &mut |act| {
-                match act {
+            dialogs::show_add(
+                host,
+                dark,
+                candidates,
+                manage_init.2,
+                |dlg| ACTIVE_DLG.set(dlg),
+                &mut |act| match act {
                     dialogs::AddAction::Launch(kind) => {
                         let label = match desktop::launch(host, kind) {
                             Ok(Some(label)) => label,
-                            Ok(None) => return (vec![], false),
+                            Ok(None) => {
+                                let (list, classic) = APP.with(|cell| {
+                                    if let Ok(mut s) = cell.try_borrow_mut() {
+                                        if let Some(app) = s.as_mut() {
+                                            let list = app
+                                                .manage_rows()
+                                                .into_iter()
+                                                .filter(|r| !r.embedded)
+                                                .collect();
+                                            return (list, app.qq_classic_count);
+                                        }
+                                    }
+                                    (vec![], 0)
+                                });
+                                return (list, classic, false);
+                            }
                             Err(e) => {
-                                APP.with(|cell| {
+                                let (list, classic) = APP.with(|cell| {
                                     if let Ok(mut s) = cell.try_borrow_mut() {
                                         if let Some(app) = s.as_mut() {
                                             app.show_toast(format!(
                                                 "无法启动{}：{e}",
                                                 kind.add_label()
                                             ));
+                                            let list = app
+                                                .manage_rows()
+                                                .into_iter()
+                                                .filter(|r| !r.embedded)
+                                                .collect();
+                                            return (list, app.qq_classic_count);
                                         }
                                     }
+                                    (vec![], 0)
                                 });
-                                return (vec![], false);
+                                return (list, classic, false);
                             }
                         };
                         APP.with(|cell| {
@@ -4410,43 +4568,43 @@ unsafe fn run_pending_modal(host: HWND) {
                                 }
                             }
                         });
-                        (vec![], true)
+                        (vec![], 0, true)
                     }
                     dialogs::AddAction::Refresh => APP.with(|cell| {
                         let Ok(mut s) = cell.try_borrow_mut() else {
-                            return (vec![], false);
+                            return (vec![], 0, false);
                         };
                         let Some(app) = s.as_mut() else {
-                            return (vec![], false);
+                            return (vec![], 0, false);
                         };
                         app.scan();
                         let list = app.manage_rows().into_iter().filter(|r| !r.embedded).collect();
-                        (list, false)
+                        (list, app.qq_classic_count, false)
                     }),
                     dialogs::AddAction::Locate(cid) => APP.with(|cell| {
                         let Ok(mut s) = cell.try_borrow_mut() else {
-                            return (vec![], false);
+                            return (vec![], 0, false);
                         };
                         let Some(app) = s.as_mut() else {
-                            return (vec![], false);
+                            return (vec![], 0, false);
                         };
                         app.locate_by_id(cid);
                         let list = app.manage_rows().into_iter().filter(|r| !r.embedded).collect();
-                        (list, false)
+                        (list, app.qq_classic_count, false)
                     }),
                     dialogs::AddAction::Attach(cid) => APP.with(|cell| {
                         let Ok(mut s) = cell.try_borrow_mut() else {
-                            return (vec![], false);
+                            return (vec![], 0, false);
                         };
                         let Some(app) = s.as_mut() else {
-                            return (vec![], false);
+                            return (vec![], 0, false);
                         };
                         let ok = app.dock_by_id(cid);
                         let list = app.manage_rows().into_iter().filter(|r| !r.embedded).collect();
-                        (list, ok)
+                        (list, app.qq_classic_count, ok)
                     }),
-                }
-            });
+                },
+            );
             ACTIVE_DLG.set(null_mut());
         }
         PendingModal::ShortcutsDialog => {
@@ -4455,10 +4613,13 @@ unsafe fn run_pending_modal(host: HWND) {
             }
         }
         PendingModal::RenameAccount(cid) => {
-            if let Some((current_note, tone, mode, has_account_avatar, avatar_path)) = rename_init {
+            if let Some((current_note, display_name, tone, mode, has_account_avatar, avatar_path)) =
+                rename_init
+            {
                 if let Some(res) = desktop::rename(
                     host,
                     &current_note,
+                    &display_name,
                     tone,
                     mode,
                     has_account_avatar,
@@ -4788,7 +4949,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     if let Some(r) = state.as_mut() {
                         let view = r.view.clone();
                         let layout = r.layout.clone();
-                        r.canvas.paint_host(w, wp as _, &view, &layout, false);
+                        r.canvas.paint_host_dc(w, wp as _, &view, &layout, false);
                     }
                 }
             });
@@ -4845,6 +5006,9 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     5 => r.layout.side_px as isize,
                     6 => r.layout.embed.top as isize,
                     7 => r.vis_hwnds.get(lp as usize).copied().unwrap_or(0) as isize,
+                    8 => r.canvas.is_dcomp_active() as isize,
+                    9 => r.view.qq_classic_count as isize,
+                    10 => r.canvas.is_glass_host() as isize,
                     _ => 0,
                 };
                 Some(v)
@@ -5025,7 +5189,7 @@ unsafe fn run() {
         PostMessageW(existing, WM_COMMAND, desktop::OPEN, 0);
         return;
     }
-    let Ok(canvas) = ui::Canvas::new() else {
+    let Ok(mut canvas) = ui::Canvas::new() else {
         alert(null_mut(), "Direct2D 初始化失败。");
         return;
     };
@@ -5081,6 +5245,7 @@ unsafe fn run() {
         0,
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    canvas.enable_dcomp_for_host(host);
     let maximized = settings.maximized;
     let is_updated = startup_args.updated_from.is_some();
     let mut app = App::new(host, canvas, settings, startup_args);

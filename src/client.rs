@@ -13,6 +13,7 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static FOCUS_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 static PANE_DARK: AtomicBool = AtomicBool::new(false);
+static PANE_GLASS: AtomicBool = AtomicBool::new(false);
 static PANE_MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static PANE_CLIENT_DRAG: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy)]
@@ -127,10 +128,35 @@ pub fn set_pane_theme(dark: bool) {
     PANE_DARK.store(dark, Ordering::Relaxed);
 }
 
+pub fn set_pane_glass(enabled: bool) {
+    PANE_GLASS.store(enabled, Ordering::Relaxed);
+}
+
 const PANE_KIND_WECHAT: isize = 1;
 const PANE_KIND_QQ: isize = 2;
 const PANE_KIND_FEISHU: isize = 3;
 const PANE_KIND_DINGTALK: isize = 4;
+
+fn pane_uses_glass_brush(pane_kind: isize, glass_host: bool) -> bool {
+    glass_host && pane_kind == PANE_KIND_WECHAT
+}
+
+unsafe fn fill_pane_bg(w: HWND, dc: HDC, r: &RECT) {
+    let kind = GetWindowLongPtrW(w, GWLP_USERDATA);
+    if pane_uses_glass_brush(kind, PANE_GLASS.load(Ordering::Relaxed)) {
+        // DWM 玻璃宿主上纯黑刷 = alpha 0 透明，让宿主 Mica 透给微信半透明边框/导航栏。
+        FillRect(dc, r, GetStockObject(BLACK_BRUSH) as HBRUSH);
+        return;
+    }
+    let rgb = if PANE_DARK.load(Ordering::Relaxed) {
+        0x141414
+    } else {
+        0xF0F4FB
+    };
+    let brush = CreateSolidBrush(ui::colorref(rgb));
+    FillRect(dc, r, brush);
+    DeleteObject(brush as _);
+}
 
 // 微信 4.2.x 客户区右上角关闭按钮实测几何（96 DPI 下 44×40 DIP，贴客户区右边界与顶边）。
 const WECHAT_CLOSE_BTN_W_DIP: i32 = 44;
@@ -508,28 +534,14 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             let dc = wp as HDC;
             let mut r = RECT::default();
             if !dc.is_null() && GetClientRect(w, &mut r) != 0 {
-                let rgb = if PANE_DARK.load(Ordering::Relaxed) {
-                    0x141414
-                } else {
-                    0xF0F4FB
-                };
-                let brush = CreateSolidBrush(ui::colorref(rgb));
-                FillRect(dc, &r, brush);
-                DeleteObject(brush as _);
+                fill_pane_bg(w, dc, &r);
             }
             return 1;
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            let rgb = if PANE_DARK.load(Ordering::Relaxed) {
-                0x141414
-            } else {
-                0xF0F4FB
-            };
-            let brush = CreateSolidBrush(ui::colorref(rgb));
-            FillRect(dc, &ps.rcPaint, brush);
-            DeleteObject(brush as _);
+            fill_pane_bg(w, dc, &ps.rcPaint);
             EndPaint(w, &ps);
             return 0;
         }
@@ -749,6 +761,80 @@ pub struct Embedded {
     style: u32,
     exstyle: u32,
     last_screen_pos: Cell<Option<(i32, i32)>>,
+    // 首次接入后同步状态机：同尺寸再接入时通过真实异步 1px 宽扰动再恢复，
+    // 迫使 Chromium/Electron 产生真实不同宽度的 resize 并重建跨进程 DComp/Viz 表面，避免白屏。
+    post_attach_sync: Cell<PostAttachSync>,
+}
+
+const POST_ATTACH_NUDGE_TIMEOUT_MS: u64 = 350;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostAttachSync {
+    None,
+    Pending,
+    Nudging {
+        nudge_w: i32,
+        target_w: i32,
+        target_h: i32,
+        started_at: Instant,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostAttachStep {
+    Normal,
+    StartNudge { nudge_w: i32, target_h: i32 },
+    WaitNudge,
+    RestoreTarget { target_w: i32, target_h: i32 },
+}
+
+fn step_post_attach_sync(
+    state: PostAttachSync,
+    cur_w: i32,
+    cur_h: i32,
+    target_w: i32,
+    target_h: i32,
+    now: Instant,
+) -> (PostAttachSync, PostAttachStep) {
+    match state {
+        PostAttachSync::None => (PostAttachSync::None, PostAttachStep::Normal),
+        PostAttachSync::Pending => {
+            if cur_w != target_w || cur_h != target_h {
+                (PostAttachSync::None, PostAttachStep::Normal)
+            } else {
+                let nudge_w = (target_w - 1).max(1);
+                (
+                    PostAttachSync::Nudging {
+                        nudge_w,
+                        target_w,
+                        target_h,
+                        started_at: now,
+                    },
+                    PostAttachStep::StartNudge { nudge_w, target_h },
+                )
+            }
+        }
+        PostAttachSync::Nudging {
+            nudge_w,
+            target_w: nudged_w,
+            target_h: nudged_h,
+            started_at,
+        } => {
+            if target_w != nudged_w || target_h != nudged_h {
+                (PostAttachSync::None, PostAttachStep::Normal)
+            } else if cur_w == nudge_w
+                || now.saturating_duration_since(started_at)
+                    >= Duration::from_millis(POST_ATTACH_NUDGE_TIMEOUT_MS)
+            {
+                (
+                    PostAttachSync::None,
+                    PostAttachStep::RestoreTarget { target_w, target_h },
+                )
+            } else {
+                (state, PostAttachStep::WaitNudge)
+            }
+        }
+    }
 }
 
 const GPU_MISSING_DEBOUNCE_COUNT: u8 = 3;
@@ -994,9 +1080,35 @@ unsafe fn display_label(kind: Kind, pid: u32, w: HWND) -> &'static str {
     "飞书"
 }
 
-unsafe fn window_kind(w: HWND) -> Option<Kind> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QqWindowMode {
+    Efficiency,
+    Classic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowMatch {
+    Client(Kind),
+    QqClassic,
+}
+
+fn classify_qq_window(style: u32, width: i32, height: i32, dpi: i32) -> Option<QqWindowMode> {
+    if style & WS_THICKFRAME == 0 {
+        return None;
+    }
+    let dpi = dpi.max(96);
+    if height < 350 * dpi / 96 {
+        return None;
+    }
+    if style & WS_MAXIMIZEBOX != 0 && width >= 540 * dpi / 96 {
+        return Some(QqWindowMode::Efficiency);
+    }
+    (width >= 260 * dpi / 96).then_some(QqWindowMode::Classic)
+}
+
+unsafe fn classify_window_raw(w: HWND, require_visible: bool) -> Option<WindowMatch> {
     let style = GetWindowLongW(w, GWL_STYLE) as u32;
-    if IsWindowVisible(w) == 0
+    if (require_visible && IsWindowVisible(w) == 0)
         || !GetWindow(w, GW_OWNER).is_null()
         || style & WS_CHILD != 0
         || GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
@@ -1006,28 +1118,40 @@ unsafe fn window_kind(w: HWND) -> Option<Kind> {
     let mut class = [0; 128];
     let n = GetClassNameW(w, class.as_mut_ptr(), class.len() as i32);
     let class = String::from_utf16_lossy(&class[..n as usize]);
-    let kind = if (class.starts_with("Qt") && class.ends_with("QWindowIcon"))
-        || class == "WeChatMainWndForPC"
-    {
+    let mut pid = 0;
+    GetWindowThreadProcessId(w, &mut pid);
+    let path = process_image_path(pid);
+    let is_qt_like = (class.starts_with("Qt") && class.ends_with("QWindowIcon"))
+        || class == "WeChatMainWndForPC";
+    let is_chrome = class == "Chrome_WidgetWin_1"
+        && (style & WS_THICKFRAME != 0)
+        && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null()).is_null();
+    let (direct_kind, is_qq) = if is_qt_like {
         // 微信 4.x 与钉钉都是 Qt 窗口，用进程主程序名区分，绝不能按类名一律认作微信。
-        let mut pid = 0;
-        GetWindowThreadProcessId(w, &mut pid);
-        match process_image_path(pid) {
-            Some(path) if Kind::WeChat.matches_path(&path) => Kind::WeChat,
-            Some(path) if Kind::DingTalk.matches_path(&path) => Kind::DingTalk,
-            _ => return None,
+        let Some(path) = path.as_deref() else {
+            return None;
+        };
+        if Kind::WeChat.matches_path(path) {
+            (Some(Kind::WeChat), false)
+        } else if Kind::DingTalk.matches_path(path) {
+            (Some(Kind::DingTalk), false)
+        } else {
+            return None;
         }
-    } else if class == "Chrome_WidgetWin_1"
-        && style & (WS_THICKFRAME | WS_MAXIMIZEBOX) == (WS_THICKFRAME | WS_MAXIMIZEBOX)
-        && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null()).is_null()
-    {
+    } else if is_chrome {
         // QQ 与飞书系 Electron 客户端窗口结构相同，用进程主程序名区分。
-        let mut pid = 0;
-        GetWindowThreadProcessId(w, &mut pid);
-        match process_image_path(pid) {
-            Some(path) if Kind::Feishu.matches_path(&path) => Kind::Feishu,
-            Some(path) if Kind::Qq.matches_path(&path) => Kind::Qq,
-            _ => return None,
+        let Some(path) = path.as_deref() else {
+            return None;
+        };
+        if Kind::Feishu.matches_path(path) {
+            if style & (WS_THICKFRAME | WS_MAXIMIZEBOX) != (WS_THICKFRAME | WS_MAXIMIZEBOX) {
+                return None;
+            }
+            (Some(Kind::Feishu), false)
+        } else if Kind::Qq.matches_path(path) {
+            (None, true)
+        } else {
+            return None;
         }
     } else {
         return None;
@@ -1044,7 +1168,88 @@ unsafe fn window_kind(w: HWND) -> Option<Kind> {
         GetWindowRect(w, &mut r);
     }
     let dpi = GetDpiForWindow(w).max(96) as i32;
-    ((r.right - r.left) >= 540 * dpi / 96 && (r.bottom - r.top) >= 350 * dpi / 96).then_some(kind)
+    let (width, height) = (r.right - r.left, r.bottom - r.top);
+    if let Some(kind) = direct_kind {
+        return (width >= 540 * dpi / 96 && height >= 350 * dpi / 96)
+            .then_some(WindowMatch::Client(kind));
+    }
+    if !is_qq {
+        return None;
+    }
+    match classify_qq_window(style, width, height, dpi)? {
+        QqWindowMode::Efficiency => Some(WindowMatch::Client(Kind::Qq)),
+        QqWindowMode::Classic => Some(WindowMatch::QqClassic),
+    }
+}
+
+unsafe fn classify_window(w: HWND) -> Option<WindowMatch> {
+    classify_window_raw(w, true)
+}
+
+unsafe fn window_kind(w: HWND) -> Option<Kind> {
+    match classify_window(w) {
+        Some(WindowMatch::Client(kind)) => Some(kind),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QqWindowObs {
+    pid: u32,
+    mode: QqWindowMode,
+    visible: bool,
+}
+
+fn count_qq_classic_windows(obs: &[QqWindowObs], embedded_qq_pids: &[u32]) -> usize {
+    let mut visible_classic = 0usize;
+    let mut excluded_hidden_pids = std::collections::HashSet::with_capacity(embedded_qq_pids.len());
+    for &pid in embedded_qq_pids {
+        excluded_hidden_pids.insert(pid);
+    }
+    for item in obs {
+        if item.visible {
+            match item.mode {
+                QqWindowMode::Efficiency => {
+                    excluded_hidden_pids.insert(item.pid);
+                }
+                QqWindowMode::Classic => {
+                    visible_classic += 1;
+                    excluded_hidden_pids.insert(item.pid);
+                }
+            }
+        }
+    }
+    let mut hidden_classic_pids = std::collections::HashSet::new();
+    for item in obs {
+        if !item.visible
+            && item.mode == QqWindowMode::Classic
+            && !excluded_hidden_pids.contains(&item.pid)
+        {
+            hidden_classic_pids.insert(item.pid);
+        }
+    }
+    visible_classic + hidden_classic_pids.len()
+}
+
+pub unsafe fn discover_qq_classic_count(embedded_qq_pids: &[u32]) -> usize {
+    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
+        let visible = IsWindowVisible(w) != 0;
+        let mode = match classify_window_raw(w, false) {
+            Some(WindowMatch::QqClassic) => QqWindowMode::Classic,
+            Some(WindowMatch::Client(Kind::Qq)) if visible => QqWindowMode::Efficiency,
+            _ => return 1,
+        };
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        if identity(Kind::Qq, w, pid).is_some() && window_count(Kind::Qq, w).is_some() {
+            let obs = &mut *(data as *mut Vec<QqWindowObs>);
+            obs.push(QqWindowObs { pid, mode, visible });
+        }
+        1
+    }
+    let mut obs = Vec::new();
+    EnumWindows(Some(visit), &mut obs as *mut Vec<QqWindowObs> as _);
+    count_qq_classic_windows(&obs, embedded_qq_pids)
 }
 
 pub unsafe fn discover() -> Vec<Client> {
@@ -1295,6 +1500,32 @@ impl Client {
                 None => window_kind(self.hwnd) == Some(self.kind) && self.title_count().is_some(),
             }
     }
+    // 已嵌入的 QQ 主窗若被 QQ 切回经典模式（丢失 attach 强制的 WS_MAXIMIZEBOX，或原地收窄到经典窄面板），
+    // 需脱离嵌入并按经典模式窗口处理，避免被强行拉回嵌入尺寸或白屏。
+    pub unsafe fn classic_mode_while_embedded(&self) -> bool {
+        if self.kind != Kind::Qq {
+            return false;
+        }
+        let Some(e) = &self.embedded else {
+            return false;
+        };
+        if GetParent(self.hwnd) != e.pane {
+            return false;
+        }
+        let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+        if style & WS_MAXIMIZEBOX == 0 {
+            return true;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(self.hwnd, &mut r) == 0 {
+            return false;
+        }
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+        let pad = self.frame_padding();
+        let width = (r.right - r.left) - 2 * pad;
+        let height = (r.bottom - r.top) - pad;
+        width < 500 * dpi / 96 && height >= 350 * dpi / 96
+    }
     pub unsafe fn attach(&mut self, host: HWND) -> Result<(), &'static str> {
         let w = self.hwnd;
         if self.embedded.is_some() {
@@ -1387,6 +1618,11 @@ impl Client {
             style,
             exstyle,
             last_screen_pos: Cell::new(None),
+            post_attach_sync: Cell::new(if self.kind == Kind::Qq {
+                PostAttachSync::Pending
+            } else {
+                PostAttachSync::None
+            }),
         };
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as _,
@@ -1636,6 +1872,70 @@ impl Client {
                     }
                 }
             }
+        }
+        DestroyWindow(e.pane);
+        if !e.surface.is_null() && IsWindow(e.surface) != 0 {
+            DestroyWindow(e.surface);
+        }
+        self.generation = next_generation();
+        self.failed = None;
+        self.embedded = None;
+        self.count = 0;
+        self.badge_count = 0;
+        self.badge = false;
+        self.acknowledge();
+        true
+    }
+    // 将已切为经典模式的 QQ 窗口以独立顶层经典窗口形式弹出（不恢复旧的效率模式样式/几何），
+    // 随后由 discover_qq_classic_count 识别并引导切回效率模式。
+    pub unsafe fn detach_classic(&mut self, taskbar: &mut notify::TaskbarBadge) -> bool {
+        let Some(e) = &self.embedded else { return true };
+        let pause = badge::pause_guard_for(self.hwnd as usize, badge::PAUSE_WAIT_TIMEOUT);
+        if !pause.is_drained() {
+            return false;
+        }
+        let mut wr = RECT::default();
+        GetWindowRect(self.hwnd, &mut wr);
+        // 停靠在离屏 surface 时当前屏幕坐标为负，改按接入前的原始顶层位置弹出。
+        let (out_x, out_y) = if e.parked {
+            (e.placement.rcNormalPosition.left, e.placement.rcNormalPosition.top)
+        } else {
+            (wr.left, wr.top)
+        };
+        ShowWindow(e.pane, SW_HIDE);
+        let policy = 0i32; // DWMNCRP_USEWINDOWSTYLE
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            self.hwnd,
+            2,
+            (&policy as *const i32).cast(),
+            4,
+        );
+        let classic_style = (e.style & !(WS_MAXIMIZEBOX | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE))
+            | WS_VISIBLE;
+        // 先恢复顶层经典样式再解绑父容器，避免 WS_CHILD 窗口被 SetParent 到桌面后随容器销毁。
+        set_style(self.hwnd, GWL_EXSTYLE, e.exstyle);
+        set_style(self.hwnd, GWL_STYLE, classic_style);
+        let target_parent = if !e.orig_parent.is_null() && IsWindow(e.orig_parent) != 0 {
+            e.orig_parent
+        } else {
+            null_mut()
+        };
+        SetParent(self.hwnd, target_parent);
+        if IsChild(e.pane, self.hwnd) != 0 || GetParent(self.hwnd) == e.pane {
+            ShowWindow(e.pane, SW_SHOWNA);
+            return false;
+        }
+        SetWindowPos(
+            self.hwnd,
+            null_mut(),
+            out_x,
+            out_y,
+            wr.right - wr.left,
+            wr.bottom - wr.top,
+            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
+            taskbar.set_tab(self.hwnd, true);
         }
         DestroyWindow(e.pane);
         if !e.surface.is_null() && IsWindow(e.surface) != 0 {
@@ -1929,6 +2229,10 @@ impl Client {
         {
             return true;
         }
+        // 已嵌入 QQ 若已切为经典模式，停止强行拉回嵌入尺寸，交由主循环脱离并引导用户切回效率模式。
+        if self.kind == Kind::Qq && self.classic_mode_while_embedded() {
+            return true;
+        }
         // 兜底：若微信自身清除了 WS_VISIBLE（非覆盖窗路径），宿主可见时异步恢复显示，避免恢复宿主后空白。
         if self.kind == Kind::WeChat
             && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0
@@ -1938,6 +2242,64 @@ impl Client {
         if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
         }
+        let (width, height) = (pane_r.right - pane_r.left, pane_r.bottom - pane_r.top);
+        let ins = nc_insets(self.hwnd);
+        let pad = self.frame_padding();
+        let (target_w, target_h) = (
+            width + ins.left + ins.right + 2 * pad,
+            height + ins.top + ins.bottom + pad,
+        );
+        let mut cur = RECT::default();
+        let (cur_w, cur_h) = if GetWindowRect(self.hwnd, &mut cur) != 0 {
+            (cur.right - cur.left, cur.bottom - cur.top)
+        } else {
+            (0, 0)
+        };
+        let (next_sync, step) = step_post_attach_sync(
+            e.post_attach_sync.get(),
+            cur_w,
+            cur_h,
+            target_w,
+            target_h,
+            Instant::now(),
+        );
+        e.post_attach_sync.set(next_sync);
+        match step {
+            PostAttachStep::StartNudge { nudge_w, target_h } => {
+                e.last_screen_pos.set(None);
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    -ins.left - pad,
+                    -ins.top,
+                    nudge_w,
+                    target_h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                );
+                return false;
+            }
+            PostAttachStep::WaitNudge => return false,
+            PostAttachStep::RestoreTarget { target_w, target_h } => {
+                e.last_screen_pos.set(None);
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    -ins.left - pad,
+                    -ins.top,
+                    target_w,
+                    target_h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                );
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+                return false;
+            }
+            PostAttachStep::Normal => {}
+        }
         if self
             .content_rect()
             .is_some_and(|cr| EqualRect(&cr, &pane_r) != 0)
@@ -1945,9 +2307,6 @@ impl Client {
             self.sync_screen_pos();
             return true;
         }
-        let (width, height) = (pane_r.right - pane_r.left, pane_r.bottom - pane_r.top);
-        let ins = nc_insets(self.hwnd);
-        let pad = self.frame_padding();
         e.last_screen_pos.set(None);
         // 永远使用纯异步 SWP_ASYNCWINDOWPOS 且不传 SWP_FRAMECHANGED，彻底杜绝跨进程 SetParent 缩放死锁。
         // 异步调用后不立即读取过期坐标，交由有限次 FIT_TIMER / sample() 兜底 / EqualRect 成立路径补发真实 WM_MOVE。
@@ -1956,8 +2315,8 @@ impl Client {
             null_mut(),
             -ins.left - pad,
             -ins.top,
-            width + ins.left + ins.right + 2 * pad,
-            height + ins.top + ins.bottom + pad,
+            target_w,
+            target_h,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
         );
         false
@@ -2006,6 +2365,10 @@ impl Client {
         }
         // 用户按住鼠标左键拖动微信边缘时不抢尺寸，松手后再自动贴合容器。
         if primary_mouse_down() {
+            return None;
+        }
+        // 同尺寸接入 1px 扰动期间跳过 Refit，由 FIT_TIMER 正常驱动恢复目标尺寸。
+        if matches!(e.post_attach_sync.get(), PostAttachSync::Nudging { .. }) {
             return None;
         }
         let mut pane_r = RECT::default();
@@ -4966,6 +5329,279 @@ fn restore_placement_reveals_minimized_only_when_requested() {
     );
 }
 
+#[test]
+fn classify_qq_window_distinguishes_efficiency_classic_and_ignored() {
+    // 1) 真机实测经典模式：style=0x14C60000（含 WS_THICKFRAME，无 WS_MAXIMIZEBOX），400×1173 @ 96 DPI
+    let classic_real_style = 0x14C6_0000u32;
+    assert_ne!(classic_real_style & WS_THICKFRAME, 0);
+    assert_eq!(classic_real_style & WS_MAXIMIZEBOX, 0);
+    assert_eq!(
+        classify_qq_window(classic_real_style, 400, 1173, 96),
+        Some(QqWindowMode::Classic)
+    );
+    // 缺 WS_MAXIMIZEBOX 但宽度较宽仍属于非效率模式 -> Classic
+    assert_eq!(
+        classify_qq_window(classic_real_style, 640, 720, 96),
+        Some(QqWindowMode::Classic)
+    );
+    // 2) 有 WS_MAXIMIZEBOX 但正常宽 < 540 DIP（如 400×1173）-> Classic
+    let eff_style = WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE;
+    assert_eq!(
+        classify_qq_window(eff_style, 400, 1173, 96),
+        Some(QqWindowMode::Classic)
+    );
+    assert_eq!(
+        classify_qq_window(eff_style, 539, 350, 96),
+        Some(QqWindowMode::Classic)
+    );
+    // 3) 效率模式不误报为经典模式
+    assert_eq!(
+        classify_qq_window(eff_style, 540, 350, 96),
+        Some(QqWindowMode::Efficiency)
+    );
+    assert_eq!(
+        classify_qq_window(eff_style, 860, 620, 96),
+        Some(QqWindowMode::Efficiency)
+    );
+    // 4) 缺少 WS_THICKFRAME 或尺寸过小不误报
+    assert_eq!(classify_qq_window(WS_VISIBLE | WS_MAXIMIZEBOX, 400, 800, 96), None);
+    assert_eq!(classify_qq_window(classic_real_style, 259, 600, 96), None);
+    assert_eq!(classify_qq_window(classic_real_style, 260, 349, 96), None);
+    assert_eq!(classify_qq_window(classic_real_style, 260, 350, 96), Some(QqWindowMode::Classic));
+    // 5) 高 DPI 缩放边界（125%/150%/200%）
+    for dpi in [120, 144, 192] {
+        let min_classic_w = 260 * dpi / 96;
+        let min_eff_w = 540 * dpi / 96;
+        let min_h = 350 * dpi / 96;
+        assert_eq!(classify_qq_window(classic_real_style, min_classic_w - 1, min_h, dpi), None);
+        assert_eq!(
+            classify_qq_window(classic_real_style, min_classic_w, min_h, dpi),
+            Some(QqWindowMode::Classic)
+        );
+        assert_eq!(classify_qq_window(classic_real_style, min_classic_w, min_h - 1, dpi), None);
+        assert_eq!(
+            classify_qq_window(eff_style, min_eff_w - 1, min_h, dpi),
+            Some(QqWindowMode::Classic)
+        );
+        assert_eq!(
+            classify_qq_window(eff_style, min_eff_w, min_h, dpi),
+            Some(QqWindowMode::Efficiency)
+        );
+        assert_eq!(classify_qq_window(eff_style, min_eff_w, min_h - 1, dpi), None);
+    }
+}
+
+#[test]
+fn count_qq_classic_windows_handles_hidden_and_dedup() {
+    let obs = |pid, mode, visible| QqWindowObs { pid, mode, visible };
+
+    // 1) 收起到托盘/靠边隐藏的经典模式 QQ 仍被检出；同进程隐藏的 800x600 辅助窗不屏蔽它
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(100, QqWindowMode::Classic, false),
+                obs(100, QqWindowMode::Efficiency, false),
+            ],
+            &[]
+        ),
+        1
+    );
+
+    // 2) 同一 PID 多个隐藏经典窗不重复误算
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(100, QqWindowMode::Classic, false),
+                obs(100, QqWindowMode::Classic, false),
+            ],
+            &[]
+        ),
+        1
+    );
+
+    // 3) 同一 PID 已有可见经典窗时，附加隐藏经典窗不重复计入
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(100, QqWindowMode::Classic, true),
+                obs(100, QqWindowMode::Classic, false),
+            ],
+            &[]
+        ),
+        1
+    );
+
+    // 4) 同一 PID 存在可见效率模式 QQ 时，隐藏经典特征窗不误报
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(200, QqWindowMode::Efficiency, true),
+                obs(200, QqWindowMode::Classic, false),
+            ],
+            &[]
+        ),
+        0
+    );
+
+    // 5) 同一 PID 存在已嵌入效率模式 QQ 时，隐藏经典特征窗不误报
+    assert_eq!(
+        count_qq_classic_windows(&[obs(300, QqWindowMode::Classic, false)], &[300]),
+        0
+    );
+
+    // 6) 多 PID 混合：已嵌入 PID 300 忽略，可见效率 PID 200 忽略，隐藏经典 PID 100/101 各计 1，可见经典 PID 102 计 1
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(100, QqWindowMode::Classic, false),
+                obs(100, QqWindowMode::Classic, false),
+                obs(101, QqWindowMode::Classic, false),
+                obs(102, QqWindowMode::Classic, true),
+                obs(200, QqWindowMode::Efficiency, true),
+                obs(200, QqWindowMode::Classic, false),
+                obs(300, QqWindowMode::Classic, false),
+            ],
+            &[300]
+        ),
+        3
+    );
+}
+
+#[test]
+fn step_post_attach_sync_transitions() {
+    let t0 = Instant::now();
+
+    // 1) None 状态直通
+    assert_eq!(
+        step_post_attach_sync(PostAttachSync::None, 1490, 949, 1490, 949, t0),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+
+    // 2) Pending 且宽高不同 -> 直接置 None 走常规贴合
+    assert_eq!(
+        step_post_attach_sync(PostAttachSync::Pending, 860, 620, 1490, 949, t0),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+    assert_eq!(
+        step_post_attach_sync(PostAttachSync::Pending, 1490, 948, 1490, 949, t0),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+
+    // 3) Pending 且同尺寸 -> 进入 Nudging 并减 1px 宽
+    let (nudging, step) =
+        step_post_attach_sync(PostAttachSync::Pending, 1490, 949, 1490, 949, t0);
+    assert_eq!(
+        nudging,
+        PostAttachSync::Nudging {
+            nudge_w: 1489,
+            target_w: 1490,
+            target_h: 949,
+            started_at: t0,
+        }
+    );
+    assert_eq!(
+        step,
+        PostAttachStep::StartNudge {
+            nudge_w: 1489,
+            target_h: 949,
+        }
+    );
+    // 宽度边界保底 >= 1
+    assert_eq!(
+        step_post_attach_sync(PostAttachSync::Pending, 1, 100, 1, 100, t0).1,
+        PostAttachStep::StartNudge {
+            nudge_w: 1,
+            target_h: 100,
+        }
+    );
+
+    // 4) 超时窗内未观测到 nudge_w -> WaitNudge 不抢跑恢复
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1490,
+            949,
+            1490,
+            949,
+            t0 + Duration::from_millis(5)
+        ),
+        (nudging, PostAttachStep::WaitNudge)
+    );
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1490,
+            949,
+            1490,
+            949,
+            t0 + Duration::from_millis(POST_ATTACH_NUDGE_TIMEOUT_MS - 1)
+        ),
+        (nudging, PostAttachStep::WaitNudge)
+    );
+
+    // 5) 观测到 cur_w == nudge_w -> 立刻置 None 并恢复 target_w
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1489,
+            949,
+            1490,
+            949,
+            t0 + Duration::from_millis(12)
+        ),
+        (
+            PostAttachSync::None,
+            PostAttachStep::RestoreTarget {
+                target_w: 1490,
+                target_h: 949,
+            }
+        )
+    );
+
+    // 6) 达到 350ms 超时未观测到 nudge_w -> 兜底置 None 并恢复 target_w
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1490,
+            949,
+            1490,
+            949,
+            t0 + Duration::from_millis(POST_ATTACH_NUDGE_TIMEOUT_MS)
+        ),
+        (
+            PostAttachSync::None,
+            PostAttachStep::RestoreTarget {
+                target_w: 1490,
+                target_h: 949,
+            }
+        )
+    );
+
+    // 7) 目标尺寸变更（宽或高变化） -> 取消 nudge，置 None 走常规贴合
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1489,
+            949,
+            1500,
+            949,
+            t0 + Duration::from_millis(20)
+        ),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1489,
+            949,
+            1490,
+            960,
+            t0 + Duration::from_millis(20)
+        ),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+}
+
 #[cfg(test)]
 mod edge_tests {
     use super::*;
@@ -5034,6 +5670,115 @@ mod edge_tests {
             );
             assert_eq!(edge_resize_code(-1, 0, w, h, dpi), None);
             assert_eq!(edge_resize_code(w, 0, w, h, dpi), None);
+        }
+    }
+
+    #[test]
+    fn pane_glass_brush_routing_and_render() {
+        assert!(pane_uses_glass_brush(PANE_KIND_WECHAT, true));
+        assert!(!pane_uses_glass_brush(PANE_KIND_WECHAT, false));
+        assert!(!pane_uses_glass_brush(PANE_KIND_QQ, true));
+        assert!(!pane_uses_glass_brush(PANE_KIND_QQ, false));
+        assert!(!pane_uses_glass_brush(0, true));
+
+        unsafe {
+            let host = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("PaneGlassHost"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!host.is_null());
+            let cls = ensure_pane_class();
+            let mk_pane = |kind: isize| {
+                let p = CreateWindowExW(
+                    0,
+                    cls,
+                    null(),
+                    WS_CHILD,
+                    0,
+                    0,
+                    16,
+                    16,
+                    host,
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                assert!(!p.is_null());
+                SetWindowLongPtrW(p, GWLP_USERDATA, kind);
+                p
+            };
+            let wx_pane = mk_pane(PANE_KIND_WECHAT);
+            let qq_pane = mk_pane(PANE_KIND_QQ);
+
+            let dc = CreateCompatibleDC(null_mut());
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 16,
+                    biHeight: -16,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old = SelectObject(dc, dib as _);
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            };
+            let sample_rgb = || -> u32 {
+                GdiFlush();
+                *(bits.cast::<u32>().add(8 * 16 + 8)) & 0x00ff_ffff
+            };
+
+            let prev_glass = PANE_GLASS.load(Ordering::Relaxed);
+            let prev_dark = PANE_DARK.load(Ordering::Relaxed);
+
+            // 1) 玻璃宿主开启 + 浅色：微信 pane 刷纯黑(玻璃透明)，QQ pane 保持浅色实体刷
+            set_pane_glass(true);
+            set_pane_theme(false);
+            fill_pane_bg(wx_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0x000000);
+            fill_pane_bg(qq_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0xF0F4FB);
+
+            // 2) 玻璃宿主开启 + 深色：微信仍刷纯黑，QQ 保持深色实体刷
+            set_pane_theme(true);
+            fill_pane_bg(wx_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0x000000);
+            fill_pane_bg(qq_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0x141414);
+
+            // 3) 玻璃宿主关闭（无 DWM / 隔离桌面 / Win10 降级）：微信恢复实体刷
+            set_pane_glass(false);
+            set_pane_theme(false);
+            fill_pane_bg(wx_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0xF0F4FB);
+
+            set_pane_glass(prev_glass);
+            set_pane_theme(prev_dark);
+            SelectObject(dc, old);
+            DeleteObject(dib as _);
+            DeleteDC(dc);
+            DestroyWindow(wx_pane);
+            DestroyWindow(qq_pane);
+            DestroyWindow(host);
         }
     }
 }

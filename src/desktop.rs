@@ -890,8 +890,49 @@ pub unsafe fn menu(
     }
 }
 
-pub unsafe fn title_style(w: HWND, dark: bool) {
-    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+const DWMSBT_NONE: i32 = 1;
+const DWMSBT_MAINWINDOW: i32 = 2; // Mica：Win11 标准主窗口材质，壁纸染色最轻微且已由 g2 实测消除 #75757A
+
+pub fn glass_host_supported(
+    dcomp_active: bool,
+    dwm_enabled: bool,
+    backdrop_hr: i32,
+    extend_hr: i32,
+) -> bool {
+    dcomp_active && dwm_enabled && backdrop_hr == 0 && extend_hr == 0
+}
+
+pub unsafe fn dwm_composition_enabled() -> bool {
+    use windows_sys::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
+    let mut enabled = 0i32;
+    DwmIsCompositionEnabled(&mut enabled) == 0 && enabled != 0
+}
+
+pub unsafe fn disable_glass_host(w: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+    use windows_sys::Win32::UI::Controls::MARGINS;
+    if !dwm_composition_enabled() {
+        return;
+    }
+    let zero = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 0,
+        cyBottomHeight: 0,
+    };
+    let _ = DwmExtendFrameIntoClientArea(w, &zero);
+    let _ = DwmSetWindowAttribute(
+        w,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        (&DWMSBT_NONE as *const i32).cast(),
+        4,
+    );
+}
+
+pub unsafe fn title_style(w: HWND, dark: bool, enable_glass: bool) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+    use windows_sys::Win32::UI::Controls::MARGINS;
     let v = dark as i32;
     DwmSetWindowAttribute(w, 20, (&v as *const i32).cast(), 4);
     let corner = 2i32; // DWMWCP_ROUND
@@ -899,6 +940,33 @@ pub unsafe fn title_style(w: HWND, dark: bool) {
     // DWMWA_COLOR_NONE (0xFFFFFFFE)：关闭系统默认 1px 外边框，彻底杜绝深色模式白边。
     let border = 0xFFFF_FFFEu32;
     DwmSetWindowAttribute(w, 34, (&border as *const u32).cast(), 4);
+
+    let dwm_enabled = dwm_composition_enabled();
+    if enable_glass && dwm_enabled {
+        // 先设 Mica(2)，仅在系统支持系统材质（Win11 22H2+）时扩展玻璃，避免 Win10/无 backdrop 透出桌面壁纸。
+        let backdrop_hr = DwmSetWindowAttribute(
+            w,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&DWMSBT_MAINWINDOW as *const i32).cast(),
+            4,
+        );
+        let extend_hr = if backdrop_hr == 0 {
+            let full = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            DwmExtendFrameIntoClientArea(w, &full)
+        } else {
+            -1
+        };
+        if glass_host_supported(true, true, backdrop_hr, extend_hr) {
+            return true;
+        }
+    }
+    disable_glass_host(w);
+    false
 }
 
 pub unsafe fn pick_avatar_file(owner: HWND) -> Option<String> {
@@ -925,13 +993,14 @@ pub unsafe fn pick_avatar_file(owner: HWND) -> Option<String> {
 pub unsafe fn rename(
     host: HWND,
     value: &str,
+    display_name: &str,
     tone: usize,
     mode: BadgeMode,
     has_account_avatar: bool,
     avatar_path: Option<&str>,
     dark: bool,
 ) -> Option<ui::EditResult> {
-    ui::show_edit_account(host, value, tone, mode, has_account_avatar, avatar_path, dark)
+    ui::show_edit_account(host, value, display_name, tone, mode, has_account_avatar, avatar_path, dark)
 }
 
 #[test]
@@ -1228,5 +1297,60 @@ fn tray_callback_parsing_flags_and_client_id_roundtrip() {
     for id in [0u64, 1, 0x0000_0001_0000_0002, 0xDEAD_BEEF_CAFE_BABE, u64::MAX] {
         let (wp, lp) = encode_client_id(id);
         assert_eq!(decode_client_id(wp, lp), id);
+    }
+}
+
+#[test]
+fn glass_host_enable_and_fallback_contracts() {
+    assert!(glass_host_supported(true, true, 0, 0));
+    assert!(!glass_host_supported(false, true, 0, 0));
+    assert!(!glass_host_supported(true, false, 0, 0));
+    assert!(!glass_host_supported(true, true, -2147024809, 0)); // E_INVALIDARG (Win10)
+    assert!(!glass_host_supported(true, true, 0, -2147467259)); // E_FAIL
+
+    unsafe {
+        let tmp = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("GlassHostProbe"),
+            WS_POPUP,
+            0,
+            0,
+            320,
+            240,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!tmp.is_null());
+        // 关闭玻璃时无论系统版本均返回 false
+        assert!(!title_style(tmp, false, false));
+        let enabled = title_style(tmp, false, true);
+        if enabled {
+            // 启用成功后 DWMWA_SYSTEMBACKDROP_TYPE(38) 必须为 Mica(2)，且切换深色保持生效
+            let mut backdrop = 0i32;
+            let hr = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                tmp,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&mut backdrop as *mut i32).cast(),
+                4,
+            );
+            assert_eq!(hr, 0);
+            assert_eq!(backdrop, DWMSBT_MAINWINDOW);
+            assert!(title_style(tmp, true, true));
+            disable_glass_host(tmp);
+            let _ = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                tmp,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&mut backdrop as *mut i32).cast(),
+                4,
+            );
+            assert_eq!(backdrop, DWMSBT_NONE);
+            println!("PASS: glass host Mica(2) enabled and cleanly disabled on DWM desktop");
+        } else {
+            println!("PASS: glass host gracefully fell back (non-DWM or pre-Win11-22H2)");
+        }
+        DestroyWindow(tmp);
     }
 }
