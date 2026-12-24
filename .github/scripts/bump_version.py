@@ -151,9 +151,11 @@ def main() -> int:
 
     candidates = [("Cargo.toml", current)]
 
+    upstream_version = None
     upstream_toml = git_show("upstream/main:Cargo.toml")
     if upstream_toml:
-        candidates.append(("upstream/main Cargo.toml", read_toml_version(upstream_toml, "upstream/main:Cargo.toml")))
+        upstream_version = read_toml_version(upstream_toml, "upstream/main:Cargo.toml")
+        candidates.append(("upstream/main Cargo.toml", upstream_version))
 
     latest_tag = os.environ.get("LATEST_RELEASE_TAG", "").strip()
     if latest_tag:
@@ -171,6 +173,8 @@ def main() -> int:
     if output:
         with open(output, "a", encoding="utf-8") as handle:
             handle.write(f"version={next_text}\n")
+            if upstream_version is not None:
+                handle.write(f"upstream_version={format_version(upstream_version)}\n")
 
     print(f"版本基准: {format_version(base)} ({base_source})")
     print(f"下一个版本: {next_text}")

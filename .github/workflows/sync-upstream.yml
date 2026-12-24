@@ -143,9 +143,15 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ steps.version.outputs.version }}"
+          upstream_version="${{ steps.version.outputs.upstream_version }}"
           commit="$(git rev-parse HEAD)"
           sha="$(sha256sum dist/FocusWindow.exe | awk '{print $1}')"
-          notes=$(printf '自动同步上游 main 并云端构建发布。\n\n- 版本：v%s\n- 提交：%s\n- FocusWindow.exe SHA-256：`%s`' "$version" "$commit" "$sha")
+          if [ -n "$upstream_version" ]; then
+            base_desc="Oct1AtJoe/FocusWindow v${upstream_version}"
+          else
+            base_desc="Oct1AtJoe/FocusWindow main"
+          fi
+          notes=$(printf '基于原版 %s 构建，保留原版功能并加入飞书系（润工作 / 飞书 / Lark）与钉钉支持。\n\n自动同步上游 main 并云端构建发布。\n\n- 基于原版：%s\n- 版本：v%s\n- 提交：%s\n- FocusWindow.exe SHA-256：`%s`' "$base_desc" "$base_desc" "$version" "$commit" "$sha")
           gh release create "v$version" "dist/FocusWindow.exe#FocusWindow.exe" \
             --repo "${{ github.repository }}" \
             --title "FocusWindow v$version" \
