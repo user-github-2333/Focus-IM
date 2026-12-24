@@ -996,7 +996,7 @@ impl App {
             String::new()
         };
         let title = c.name();
-        let subtitle = format!("{} · {state}{unread_str}", c.kind.label());
+        let subtitle = format!("{} · {state}{unread_str}", c.label);
         self.hover_card
             .show(self.host, self.dark, c.id, &title, &subtitle, anchor);
     }
@@ -4107,7 +4107,7 @@ unsafe fn run_pending_modal(host: HWND) {
                 } else {
                     "独立窗口"
                 };
-                format!("{}\n{} · {st}\n{}", c.name(), c.kind.label(), c.embedded.is_some() as u8)
+                format!("{}\n{} · {st}\n{}", c.name(), c.label, c.embedded.is_some() as u8)
             }),
             _ => None,
         };
@@ -4390,7 +4390,7 @@ unsafe fn run_pending_modal(host: HWND) {
                             APP.with(|cell| {
                                 if let Ok(mut s) = cell.try_borrow_mut() {
                                     if let Some(app) = s.as_mut() {
-                                        app.show_toast(format!("无法启动{}：{e}", kind.label()));
+                                        app.show_toast(format!("无法启动{}：{e}", kind.add_label()));
                                     }
                                 }
                             });
@@ -4399,7 +4399,7 @@ unsafe fn run_pending_modal(host: HWND) {
                         APP.with(|cell| {
                             if let Ok(mut s) = cell.try_borrow_mut() {
                                 if let Some(app) = s.as_mut() {
-                                    app.show_toast(format!("正在启动{}，登录后可接入", kind.label()));
+                                    app.show_toast(format!("正在启动{}，登录后可接入", kind.add_label()));
                                 }
                             }
                         });

@@ -1345,7 +1345,7 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         let box_ = [x, 92.0, ADD_CARD_W, 104.0];
         st.canvas.fill(box_, 16.0, if st.hover == hit { p.hover } else { p.muted });
         st.canvas.draw_platform_badge(x + (ADD_CARD_W - 36.0) / 2.0, 112.0, 36.0, kind);
-        let label = if kind == Kind::Feishu { "飞书/润工作" } else { kind.label() };
+        let label = kind.add_label();
         st.canvas.text(label, [x, 156.0, ADD_CARD_W, 24.0], F_BTN, p.ink);
     }
 

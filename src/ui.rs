@@ -681,6 +681,8 @@ pub enum Hit {
 pub struct ItemView {
     pub id: u64,
     pub kind: Kind,
+    // 实际客户端品牌（润工作/飞书/Lark），空态与托盘弹层不能退回 kind.label()。
+    pub label: &'static str,
     pub tint: u32,
     pub badge_mode: desktop::BadgeMode,
     pub avatar_path: Option<String>,
@@ -745,6 +747,7 @@ impl From<&Client> for ItemView {
         Self {
             id: c.id,
             kind: c.kind,
+            label: c.label,
             tint: TONES[tone_idx],
             badge_mode: c.badge_mode,
             avatar_path: c.avatar_path.clone(),
@@ -1817,7 +1820,7 @@ impl Canvas {
                 if let Some(err) = item.failed {
                     self.text(err, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
                 } else {
-                    let msg = format!("{} 正在独立运行。接入后，可以在侧栏切换到这个窗口。", item.kind.label());
+                    let msg = format!("{} 正在独立运行。接入后，可以在侧栏切换到这个窗口。", item.label);
                     self.text(&msg, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.minor);
                 }
                 if let Some(btn) = l.hero_primary {
@@ -3213,7 +3216,7 @@ unsafe fn paint_tray_popup(w: HWND, dc: HDC, st: &mut TrayPopupData) {
         st.canvas
             .text(&item.name, [tx, y + 6.0, tw, 20.0], F_MENU, p.ink);
         st.canvas
-            .text(item.kind.label(), [tx, y + 25.0, tw, 17.0], F_SUB, p.minor);
+            .text(item.label, [tx, y + 25.0, tw, 17.0], F_SUB, p.minor);
 
         y += TRAY_POPUP_ROW_H;
     }

@@ -652,6 +652,14 @@ impl Kind {
         }
     }
 
+    // 添加账号、启动提示等尚未区分具体客户端的场景，飞书系统一显示为「飞书/润工作」。
+    pub fn add_label(self) -> &'static str {
+        match self {
+            Self::Feishu => "飞书/润工作",
+            _ => self.label(),
+        }
+    }
+
     // Electron/Chromium 客户端共享同一套嵌入、焦点与采样语义。
     pub fn chromium(self) -> bool {
         matches!(self, Self::Qq | Self::Feishu)
@@ -2787,6 +2795,31 @@ unsafe fn capture_avatar_from_rect(
         .or_else(|| capture(hwnd, 0, 0, PW_CLIENTONLY))
 }
 
+// 飞书系 Chromium 未开放 UIA 树，左上角账号头像按钮位置随 DPI 固定，按客户区几何裁剪。
+unsafe fn feishu_avatar_rect(hwnd: HWND) -> Option<windows::Win32::Foundation::RECT> {
+    let mut cr = RECT::default();
+    if GetClientRect(hwnd, &mut cr) == 0 || cr.right < 1 || cr.bottom < 1 {
+        return None;
+    }
+    let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    if cr.right < px(120) || cr.bottom < px(120) {
+        return None;
+    }
+    // 润工作/飞书/Lark 的导航头像按钮在客户区 (18,21)-(49,52) DIP，31 DIP 正方形。
+    let mut tl = POINT { x: px(18), y: px(21) };
+    let mut br = POINT { x: px(49), y: px(52) };
+    if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
+        return None;
+    }
+    Some(windows::Win32::Foundation::RECT {
+        left: tl.x,
+        top: tl.y,
+        right: br.x,
+        bottom: br.y,
+    })
+}
+
 // 仅通过 Windows 标准 UIA 读取窗口左上角头像按钮的公开 Name 与头像小区域，绝不读进程内存或聊天内容。
 unsafe fn probe_account(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
@@ -2800,6 +2833,15 @@ unsafe fn probe_account(
         TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
         UIA_ControlTypePropertyId, UIA_ImageControlTypeId,
     };
+    // 飞书系没有可访问的 UIA 树，账号名读不到，但左上角头像仍可按固定几何采集。
+    if kind == Kind::Feishu {
+        if !want_avatar {
+            return None;
+        }
+        return feishu_avatar_rect(hwnd)
+            .and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen))
+            .map(|avatar| (None, Some(avatar)));
+    }
     let root = uia
         .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd))
         .ok()?;

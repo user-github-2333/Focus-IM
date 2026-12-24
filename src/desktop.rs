@@ -644,7 +644,7 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
             }
             Kind::DingTalk => "钉钉主程序\0DingTalk.exe\0",
         });
-        let title = wide(&format!("选择{}安装目录中的主程序", kind.label()));
+        let title = wide(&format!("选择{}安装目录中的主程序", kind.add_label()));
         let mut ofn = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
             hwndOwner: host,
@@ -779,6 +779,7 @@ fn tray_lifecycle() {
         let sample_unread = vec![ui::ItemView {
             id: 1,
             kind: Kind::WeChat,
+            label: "微信",
             tint: ui::TONES[0],
             badge_mode: BadgeMode::Initial,
             avatar_path: None,
@@ -1077,6 +1078,7 @@ fn unread_ranking_badges_and_tray_tip_utf16_truncation() {
     let mk = |id: u64, kind: Kind, name: &str, embedded: bool, unread: bool, count: u32| ui::ItemView {
         id,
         kind,
+        label: kind.label(),
         tint: ui::TONES[0],
         badge_mode: BadgeMode::Initial,
         avatar_path: None,
