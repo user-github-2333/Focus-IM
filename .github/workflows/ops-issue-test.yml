@@ -1,0 +1,28 @@
+name: Ops issue permission test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Try REST issue creation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -x
+          num=$(gh api --method POST "repos/${{ github.repository }}/issues" -f title="ops issue permission test" -f body="temporary test issue" --jq .number) && echo "rest_number=$num" || echo "rest_failed"
+          if [ -n "$num" ]; then
+            gh api --method PATCH "repos/${{ github.repository }}/issues/$num" -f state=closed -f state_reason=not_planned || true
+          fi
+      - name: Try GraphQL issue creation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -x
+          gh issue create --title "ops GraphQL permission test" --body "temporary test issue" || echo "graphql_failed"
