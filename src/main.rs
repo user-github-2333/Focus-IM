@@ -1156,7 +1156,7 @@ impl App {
         let focused = c.focus_embedded();
         if notify_activate && focused {
             PostMessageW(c.hwnd, WM_NCACTIVATE, 1, 0);
-            if c.kind != Kind::Qq {
+            if !c.kind.chromium() {
                 PostMessageW(c.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
             }
         }
@@ -2038,6 +2038,7 @@ impl App {
             .map(|c| dialogs::ManageRow {
                 id: c.id,
                 kind: c.kind,
+                label: c.label,
                 name: c.name(),
                 pid: c.pid,
                 embedded: c.embedded.is_some(),
@@ -2270,21 +2271,21 @@ impl App {
                 }
             }
             let now = Instant::now();
-            let is_qq = c.kind == Kind::Qq;
+            let is_chromium = c.kind.chromium();
             let is_parked = c.parked();
-            // 用户正在与当前活跃前台窗口交互的静默期内（微信 250ms / QQ 350ms）跳过其 PrintWindow，后台窗口照常采样。
+            // 用户正在与当前活跃前台窗口交互的静默期内（微信 250ms / Chromium 350ms）跳过其 PrintWindow，后台窗口照常采样。
             if active_idx == Some(i)
                 && host_live
                 && !is_parked
                 && self.last_pane_input.is_some_and(|t| {
-                    now.saturating_duration_since(t) < Duration::from_millis(input_quiet_ms(is_qq))
+                    now.saturating_duration_since(t) < Duration::from_millis(input_quiet_ms(is_chromium))
                 })
             {
                 continue;
             }
             let Some(e) = &mut c.embedded else { continue };
             if should_skip_badge_sample(
-                is_qq,
+                is_chromium,
                 is_parked,
                 now,
                 self.switch_quiet_at,
@@ -2332,13 +2333,13 @@ impl App {
         if !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
             return;
         }
-        let is_qq = c.kind == Kind::Qq;
-        if is_qq
+        let is_chromium = c.kind.chromium();
+        if is_chromium
             && should_skip_badge_sample(true, false, Instant::now(), self.switch_quiet_at, None)
         {
             return;
         }
-        SetTimer(self.host, FAST_BADGE_TIMER, fast_badge_ms(is_qq), None);
+        SetTimer(self.host, FAST_BADGE_TIMER, fast_badge_ms(is_chromium), None);
     }
 
     unsafe fn sample_fast_badge(&mut self) {
@@ -2350,9 +2351,9 @@ impl App {
         };
         let now = Instant::now();
         let c = &mut self.clients[i];
-        let is_qq = c.kind == Kind::Qq;
+        let is_chromium = c.kind.chromium();
         if self.last_pane_input.is_some_and(|t| {
-            now.saturating_duration_since(t) < Duration::from_millis(input_quiet_ms(is_qq))
+            now.saturating_duration_since(t) < Duration::from_millis(input_quiet_ms(is_chromium))
         }) {
             return;
         }
@@ -2362,7 +2363,7 @@ impl App {
         let Some(e) = &mut c.embedded else {
             return;
         };
-        if should_skip_badge_sample(is_qq, false, now, self.switch_quiet_at, e.last_badge_sample) {
+        if should_skip_badge_sample(is_chromium, false, now, self.switch_quiet_at, e.last_badge_sample) {
             return;
         }
         self.sampler.send(badge::Request {
@@ -2372,7 +2373,7 @@ impl App {
             pane: e.pane as usize,
             generation: c.generation,
             root: self.host as usize,
-            allow_full: is_qq,
+            allow_full: is_chromium,
         });
         e.last_badge_sample = Some(now);
     }
@@ -2489,8 +2490,8 @@ impl App {
             {
                 return;
             }
-            let is_qq = c.kind == Kind::Qq;
-            if !is_qq && hwnd != c.hwnd {
+            let is_chromium = c.kind.chromium();
+            if !is_chromium && hwnd != c.hwnd {
                 c.focus = hwnd;
             }
             if self.active_index() == Some(i)
@@ -4184,7 +4185,7 @@ unsafe fn run_pending_modal(host: HWND) {
                                     dlg,
                                     cur_dark,
                                     "启用开机自动启动？",
-                                    "将在当前用户登录项添加 Focus Window。\n不会自动登录微信或 QQ 账号。",
+                                    "将在当前用户登录项添加 Focus Window。\n不会自动登录微信、QQ、飞书/润工作或钉钉账号。",
                                     "启用",
                                     false,
                                 )
@@ -4297,7 +4298,7 @@ unsafe fn run_pending_modal(host: HWND) {
                         host,
                         cur_dark,
                         "退出 Focus Window？",
-                        "已接入的窗口将恢复独立运行。\n微信和 QQ 会保持登录，不会被关闭。",
+                        "已接入的窗口将恢复独立运行。\n微信、QQ、飞书/润工作和钉钉会保持登录，不会被关闭。",
                         "退出",
                         true,
                     ) {
@@ -5282,6 +5283,7 @@ fn test_client(number: usize) -> Client {
         id: client::next_client_id(),
         generation: client::next_generation(),
         kind: client::Kind::WeChat,
+        label: "微信",
         hwnd: null_mut(),
         pid: 1,
         start_time: 1,

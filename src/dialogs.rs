@@ -9,6 +9,8 @@ use ui::{
 pub struct ManageRow {
     pub id: u64,
     pub kind: Kind,
+    // 飞书系品牌（润工作/飞书/Lark），其余平台与 kind.label() 相同。
+    pub label: &'static str,
     pub name: String,
     pub pid: u32,
     pub embedded: bool,
@@ -469,7 +471,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             22,
             284.0,
             "启动时自动接入候选窗口",
-            "打开或开机自启时一次性接入已有微信和 QQ",
+            "打开或自启时接入已有微信、QQ、飞书/润工作、钉钉",
             st.snap.auto_attach,
         ),
         (
@@ -940,7 +942,7 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
 
     if st.rows.is_empty() {
         st.canvas.text(
-            "未发现微信或 QQ 窗口，点下方「刷新列表」或「添加账号」。",
+            "未发现微信、QQ、飞书/润工作或钉钉窗口，点下方「刷新列表」或「添加账号」。",
             [24.0, 180.0, cw - 48.0, 28.0],
             F_SUB_C,
             p.minor,
@@ -961,7 +963,7 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
             } else {
                 "独立窗口"
             };
-            let sub = format!("{} · {state_str} · PID {}", row.kind.label(), row.pid);
+            let sub = format!("{} · {state_str} · PID {}", row.label, row.pid);
             st.canvas.text(
                 &sub,
                 [62.0, y + 32.0, text_w, 18.0],
@@ -1267,26 +1269,36 @@ struct AddState<'a> {
     on_action: &'a mut dyn FnMut(AddAction) -> (Vec<ManageRow>, bool),
 }
 
-// 1=close, 2=launch wechat, 3=launch qq, 4=refresh, 5=done, 100+i*2=attach, 100+i*2+1=locate
+// 添加账号弹窗基准宽度（DIP），四张平台卡片横排。
+const ADD_W: f32 = 480.0;
+const ADD_CARD_W: f32 = 96.0;
+const ADD_CARD_X: [f32; 4] = [24.0, 136.0, 248.0, 360.0];
+
+// 1=close, 2=launch wechat, 3=launch qq, 6=launch feishu, 7=launch dingtalk,
+// 4=refresh, 5=done, 100+i*2=attach, 100+i*2+1=locate
 fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
-    if (352.0..=384.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
+    if (ADD_W - 48.0..=ADD_W - 16.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
         return 1;
     }
     if (92.0..=196.0).contains(&dy) {
-        if (24.0..=194.0).contains(&dx) {
-            return 2;
-        }
-        if (206.0..=376.0).contains(&dx) {
-            return 3;
+        for (i, &x) in ADD_CARD_X.iter().enumerate() {
+            if (x..=x + ADD_CARD_W).contains(&dx) {
+                return match i {
+                    0 => 2,
+                    1 => 3,
+                    2 => 6,
+                    _ => 7,
+                };
+            }
         }
     }
     for (i, _) in st.candidates.iter().take(3).enumerate() {
         let y = 238.0 + i as f32 * 52.0;
         if dy >= y && dy < y + 52.0 {
-            if (312.0..=376.0).contains(&dx) && (y + 10.0..=y + 42.0).contains(&dy) {
+            if (392.0..=456.0).contains(&dx) && (y + 10.0..=y + 42.0).contains(&dy) {
                 return 100 + (i as i32) * 2;
             }
-            if (246.0..=304.0).contains(&dx) && (y + 10.0..=y + 42.0).contains(&dy) {
+            if (326.0..=384.0).contains(&dx) && (y + 10.0..=y + 42.0).contains(&dy) {
                 return 100 + (i as i32) * 2 + 1;
             }
         }
@@ -1295,7 +1307,7 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
         if (24.0..=114.0).contains(&dx) {
             return 4;
         }
-        if (292.0..=376.0).contains(&dx) {
+        if (ADD_W - 108.0..=ADD_W - 24.0).contains(&dx) {
             return 5;
         }
     }
@@ -1317,17 +1329,24 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
             .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 18.0, 1.0, p.divider);
     }
     st.canvas.text("添加账号", [24.0, 20.0, 280.0, 28.0], F_HEAD, p.ink);
+    let close_x = cw - 48.0;
     if st.hover == 1 {
-        st.canvas.fill([352.0, 18.0, 32.0, 32.0], 16.0, p.hover);
+        st.canvas.fill([close_x, 18.0, 32.0, 32.0], 16.0, p.hover);
     }
-    st.canvas.text("×", [352.0, 17.0, 32.0, 32.0], F_BTN, p.minor);
+    st.canvas.text("×", [close_x, 17.0, 32.0, 32.0], F_BTN, p.minor);
     st.canvas.text("启动应用，或从下方选择已发现的独立窗口接入。", [24.0, 56.0, cw - 48.0, 22.0], F_SUB, p.minor);
 
-    for (hit, x, kind) in [(2, 24.0, Kind::WeChat), (3, 206.0, Kind::Qq)] {
-        let box_ = [x, 92.0, 170.0, 104.0];
+    for (i, kind) in [Kind::WeChat, Kind::Qq, Kind::Feishu, Kind::DingTalk]
+        .into_iter()
+        .enumerate()
+    {
+        let hit = [2, 3, 6, 7][i];
+        let x = ADD_CARD_X[i];
+        let box_ = [x, 92.0, ADD_CARD_W, 104.0];
         st.canvas.fill(box_, 16.0, if st.hover == hit { p.hover } else { p.muted });
-        st.canvas.draw_platform_badge(x + 67.0, 112.0, 36.0, kind);
-        st.canvas.text(kind.label(), [x, 156.0, 170.0, 24.0], F_BTN, p.ink);
+        st.canvas.draw_platform_badge(x + (ADD_CARD_W - 36.0) / 2.0, 112.0, 36.0, kind);
+        let label = if kind == Kind::Feishu { "飞书/润工作" } else { kind.label() };
+        st.canvas.text(label, [x, 156.0, ADD_CARD_W, 24.0], F_BTN, p.ink);
     }
 
     st.canvas.text("已发现的独立窗口", [24.0, 212.0, 240.0, 20.0], F_MENU, p.ink);
@@ -1342,19 +1361,19 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         for (i, row) in st.candidates.iter().take(3).enumerate() {
             let y = 238.0 + i as f32 * 52.0;
             st.canvas.draw_platform_badge(24.0, y + 12.0, 26.0, row.kind);
-            st.canvas.text(&row.name, [58.0, y + 6.0, 180.0, 22.0], F_ACC, p.ink);
+            st.canvas.text(&row.name, [58.0, y + 6.0, 250.0, 22.0], F_ACC, p.ink);
             st.canvas.text(
-                &format!("{} · PID {}", row.kind.label(), row.pid),
-                [58.0, y + 28.0, 180.0, 18.0],
+                &format!("{} · PID {}", row.label, row.pid),
+                [58.0, y + 28.0, 250.0, 18.0],
                 F_SUB,
                 p.minor,
             );
             let att = 100 + (i as i32) * 2;
             let loc = att + 1;
-            st.canvas.fill([246.0, y + 10.0, 58.0, 30.0], 15.0, if st.hover == loc { p.hover } else { p.muted });
-            st.canvas.text("定位", [246.0, y + 10.0, 58.0, 30.0], F_SUB_C, p.ink);
-            st.canvas.fill([312.0, y + 10.0, 64.0, 30.0], 15.0, if st.hover == att { p.indicator } else { p.accent });
-            st.canvas.text("接入", [312.0, y + 10.0, 64.0, 30.0], F_SUB_C, p.on_accent);
+            st.canvas.fill([326.0, y + 10.0, 58.0, 30.0], 15.0, if st.hover == loc { p.hover } else { p.muted });
+            st.canvas.text("定位", [326.0, y + 10.0, 58.0, 30.0], F_SUB_C, p.ink);
+            st.canvas.fill([392.0, y + 10.0, 64.0, 30.0], 15.0, if st.hover == att { p.indicator } else { p.accent });
+            st.canvas.text("接入", [392.0, y + 10.0, 64.0, 30.0], F_SUB_C, p.on_accent);
             st.canvas.fill([24.0, y + 51.0, cw - 48.0, 1.0], 0.0, p.divider);
         }
     }
@@ -1363,8 +1382,9 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         st.canvas.fill([18.0, 404.0, 96.0, 38.0], 19.0, p.hover);
     }
     st.canvas.text("刷新发现", [24.0, 404.0, 84.0, 38.0], F_MENU, p.accent);
-    st.canvas.fill([292.0, 404.0, 84.0, 38.0], 19.0, if st.hover == 5 { p.hover } else { p.muted });
-    st.canvas.text("完成", [292.0, 404.0, 84.0, 38.0], F_BTN, p.ink);
+    let done_x = cw - 108.0;
+    st.canvas.fill([done_x, 404.0, 84.0, 38.0], 19.0, if st.hover == 5 { p.hover } else { p.muted });
+    st.canvas.text("完成", [done_x, 404.0, 84.0, 38.0], F_BTN, p.ink);
     st.canvas.finish(w);
 }
 
@@ -1427,8 +1447,13 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                         InvalidateRect(w, null(), 0);
                     }
                 }
-                3 => {
-                    let (rows, close) = (st.on_action)(AddAction::Launch(Kind::Qq));
+                h @ (3 | 6 | 7) => {
+                    let kind = match h {
+                        3 => Kind::Qq,
+                        6 => Kind::Feishu,
+                        _ => Kind::DingTalk,
+                    };
+                    let (rows, close) = (st.on_action)(AddAction::Launch(kind));
                     st.candidates = rows;
                     if close {
                         st.done = true;
@@ -1499,7 +1524,7 @@ pub unsafe fn show_add(
     };
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
-    let (dw, dh) = (scale(400, dpi), scale(462, dpi));
+    let (dw, dh) = (scale(ADD_W as i32, dpi), scale(462, dpi));
     let mut hr = RECT::default();
     GetWindowRect(host, &mut hr);
     let (x, y) = clamp_to_monitor(

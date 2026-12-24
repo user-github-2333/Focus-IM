@@ -1,6 +1,10 @@
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 use windows_sys::Win32::{
     System::Registry::*,
     UI::{Controls::Dialogs::*, Shell::*},
@@ -211,7 +215,10 @@ impl Default for Settings {
 }
 
 fn is_account_key(key: &str) -> bool {
-    key.starts_with("wechat:account:") || key.starts_with("qq:account:")
+    key.starts_with("wechat:account:")
+        || key.starts_with("qq:account:")
+        || key.starts_with("feishu:account:")
+        || key.starts_with("dingtalk:account:")
 }
 
 fn file() -> io::Result<PathBuf> {
@@ -433,6 +440,175 @@ fn startup_round_trip() {
     }
 }
 
+// 飞书系定制版（润工作等）安装信息位于 HKCU\Software\Feishu-<租户> 或 Lark-<租户>。
+unsafe fn lark_installed_path() -> Option<PathBuf> {
+    let mut root: HKEY = null_mut();
+    if RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        w!("Software"),
+        0,
+        KEY_READ,
+        &mut root,
+    ) != 0
+    {
+        return None;
+    }
+    let mut found = None;
+    let mut index = 0u32;
+    loop {
+        let mut name = [0u16; 128];
+        let mut len = name.len() as u32;
+        if RegEnumKeyExW(
+            root,
+            index,
+            name.as_mut_ptr(),
+            &mut len,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        ) != 0
+        {
+            break;
+        }
+        index += 1;
+        let sub = String::from_utf16_lossy(&name[..len as usize]);
+        let lower = sub.to_ascii_lowercase();
+        if !lower.starts_with("feishu") && !lower.starts_with("lark") && !lower.starts_with("rwork") {
+            continue;
+        }
+        let key = wide(&format!("Software\\{sub}"));
+        let Some(dir) = string_value(HKEY_CURRENT_USER, key.as_ptr(), w!("InstallDir")) else {
+            continue;
+        };
+        let exe = string_value(HKEY_CURRENT_USER, key.as_ptr(), w!("ExeFileName"));
+        let dir = PathBuf::from(dir.trim_matches('"'));
+        let candidates: Vec<PathBuf> = match exe {
+            Some(exe) if !exe.trim().is_empty() => vec![dir.join(exe.trim_matches('"'))],
+            _ => vec![
+                dir.join("app").join("Rwork3.0.exe"),
+                dir.join("Rwork3.0.exe"),
+                dir.join("Feishu.exe"),
+                dir.join("Lark.exe"),
+            ],
+        };
+        if let Some(path) = candidates
+            .into_iter()
+            .find(|p| p.is_absolute() && Kind::Feishu.matches_path(p) && p.is_file())
+        {
+            found = Some(path);
+            break;
+        }
+    }
+    RegCloseKey(root);
+    if found.is_some() {
+        return found;
+    }
+    // 兜底：读取飞书/Lark 协议注册的打开命令。
+    for proto in ["feishu", "lark"] {
+        let key = wide(&format!("Software\\Classes\\{proto}\\shell\\open\\command"));
+        let default_value = wide("");
+        let Some(cmd) = string_value(HKEY_CURRENT_USER, key.as_ptr(), default_value.as_ptr())
+        else {
+            continue;
+        };
+        let trimmed = cmd.trim().trim_start_matches('"');
+        let candidate = match trimmed.find('"') {
+            Some(end) => &trimmed[..end],
+            None => trimmed.split_whitespace().next().unwrap_or(""),
+        };
+        let path = PathBuf::from(candidate);
+        if path.is_absolute() && Kind::Feishu.matches_path(&path) && path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+// 从带引号或带参数的命令行里取出可执行文件路径。
+fn command_exe(cmd: &str) -> Option<PathBuf> {
+    let text = cmd.trim();
+    let candidate = if let Some(rest) = text.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        text.split_whitespace().next().unwrap_or("")
+    };
+    (!candidate.is_empty()).then(|| PathBuf::from(candidate))
+}
+
+// 钉钉安装位置：卸载项 DisplayIcon/UninstallString，或 dingtalk 协议注册的打开命令。
+unsafe fn dingtalk_installed_path() -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for (hive, key) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DingTalk"),
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DingTalk"),
+        ),
+        (
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DingTalk"),
+        ),
+    ] {
+        if let Some(icon) = string_value(hive, key, w!("DisplayIcon")) {
+            let path = PathBuf::from(icon.split(',').next().unwrap_or(&icon).trim_matches('"'));
+            // DisplayIcon 通常为 <root>\main\current\logo.ico，上溯两级得到安装根目录。
+            if let Some(dir) = path.parent() {
+                if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+                    roots.push(root.to_path_buf());
+                }
+                roots.push(dir.to_path_buf());
+            }
+        }
+        if let Some(exe) = string_value(hive, key, w!("UninstallString"))
+            .and_then(|cmd| command_exe(&cmd))
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            roots.push(exe);
+        }
+    }
+    for proto in ["dingtalk", "dingtalkscheme"] {
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            let key = wide(&format!(
+                "Software\\Classes\\{proto}\\shell\\open\\command"
+            ));
+            let default_value = wide("");
+            if let Some(dir) = string_value(hive, key.as_ptr(), default_value.as_ptr())
+                .and_then(|cmd| command_exe(&cmd))
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+            {
+                roots.push(dir);
+            }
+        }
+    }
+    for root in &roots {
+        for rel in [
+            "main\\current\\DingTalk.exe",
+            "main\\current_new\\DingTalk.exe",
+            "main\\DingTalk.exe",
+            "DingTalk.exe",
+        ] {
+            let path = root.join(rel);
+            if path.is_absolute() && Kind::DingTalk.matches_path(&path) && path.is_file() {
+                return Some(path);
+            }
+        }
+        // 版本目录名变化时兜底扫描 main\*。
+        if let Ok(entries) = fs::read_dir(root.join("main")) {
+            for entry in entries.flatten() {
+                let path = entry.path().join("DingTalk.exe");
+                if path.is_absolute() && Kind::DingTalk.matches_path(&path) && path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 unsafe fn installed_path(kind: Kind) -> Option<PathBuf> {
     match kind {
         Kind::WeChat => ["Weixin", "WeChat"].into_iter().find_map(|name| {
@@ -451,6 +627,8 @@ unsafe fn installed_path(kind: Kind) -> Option<PathBuf> {
             let path = PathBuf::from(icon.strip_suffix(",0").unwrap_or(&icon).trim_matches('"'));
             (path.is_absolute() && kind.matches_path(&path) && path.is_file()).then_some(path)
         }),
+        Kind::Feishu => lark_installed_path(),
+        Kind::DingTalk => dingtalk_installed_path(),
     }
 }
 
@@ -461,6 +639,10 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
         let filter = wide(match kind {
             Kind::WeChat => "微信主程序\0Weixin.exe;WeChat.exe\0",
             Kind::Qq => "QQ 主程序\0QQ.exe\0",
+            Kind::Feishu => {
+                "润工作/飞书主程序\0Rwork3.0.exe;Rwork.exe;Feishu.exe;Lark.exe\0"
+            }
+            Kind::DingTalk => "钉钉主程序\0DingTalk.exe\0",
         });
         let title = wide(&format!("选择{}安装目录中的主程序", kind.label()));
         let mut ofn = OPENFILENAMEW {
@@ -484,6 +666,8 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
         return Err(io::Error::other(match kind {
             Kind::WeChat => "请选择 Weixin.exe 或 WeChat.exe",
             Kind::Qq => "请选择 QQ.exe",
+            Kind::Feishu => "请选择 Rwork3.0.exe、Feishu.exe 或 Lark.exe",
+            Kind::DingTalk => "请选择 DingTalk.exe",
         }));
     }
     std::process::Command::new(&path)
@@ -750,10 +934,11 @@ pub unsafe fn rename(
 
 #[test]
 fn account_notes_persist_across_offline_and_restart() {
-    let make = |kind, key: &str, account: Option<&str>, note: &str| client::Client {
+    let make = |kind: client::Kind, key: &str, account: Option<&str>, note: &str| client::Client {
         id: client::next_client_id(),
         generation: client::next_generation(),
         kind,
+        label: kind.label(),
         hwnd: null_mut(),
         pid: 1,
         start_time: 1,

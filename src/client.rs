@@ -129,6 +129,8 @@ pub fn set_pane_theme(dark: bool) {
 
 const PANE_KIND_WECHAT: isize = 1;
 const PANE_KIND_QQ: isize = 2;
+const PANE_KIND_FEISHU: isize = 3;
+const PANE_KIND_DINGTALK: isize = 4;
 
 // 微信 4.2.x 客户区右上角关闭按钮实测几何（96 DPI 下 44×40 DIP，贴客户区右边界与顶边）。
 const WECHAT_CLOSE_BTN_W_DIP: i32 = 44;
@@ -629,6 +631,8 @@ pub const PANE_INPUT: u32 = WM_APP + 18;
 pub enum Kind {
     WeChat,
     Qq,
+    Feishu,
+    DingTalk,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,15 +647,30 @@ impl Kind {
         match self {
             Self::WeChat => "微信",
             Self::Qq => "QQ",
+            Self::Feishu => "飞书",
+            Self::DingTalk => "钉钉",
         }
     }
 
+    // Electron/Chromium 客户端共享同一套嵌入、焦点与采样语义。
+    pub fn chromium(self) -> bool {
+        matches!(self, Self::Qq | Self::Feishu)
+    }
+
+    // 飞书系（润工作/飞书/Lark）共用同一进程文件名集合。
     pub fn matches_path(self, path: &std::path::Path) -> bool {
         path.file_name().is_some_and(|n| match self {
             Self::WeChat => {
                 n.eq_ignore_ascii_case("Weixin.exe") || n.eq_ignore_ascii_case("WeChat.exe")
             }
             Self::Qq => n.eq_ignore_ascii_case("QQ.exe"),
+            Self::Feishu => {
+                n.eq_ignore_ascii_case("Rwork3.0.exe")
+                    || n.eq_ignore_ascii_case("Rwork.exe")
+                    || n.eq_ignore_ascii_case("Feishu.exe")
+                    || n.eq_ignore_ascii_case("Lark.exe")
+            }
+            Self::DingTalk => n.eq_ignore_ascii_case("DingTalk.exe"),
         })
     }
 }
@@ -661,6 +680,8 @@ pub struct Client {
     pub id: u64,
     pub generation: u64,
     pub kind: Kind,
+    // 飞书系按进程/标题区分品牌（润工作/飞书/Lark），其余平台与 Kind 默认名一致。
+    pub label: &'static str,
     pub hwnd: HWND,
     pub pid: u32,
     pub start_time: u64,
@@ -731,6 +752,11 @@ fn parse_title(kind: Kind, s: &str) -> Option<u32> {
     let bases: &[&str] = match kind {
         Kind::WeChat => &["微信", "wechat", "weixin"],
         Kind::Qq => &["qq"],
+        // 润工作主标题为「润工作3.0」，飞书/Lark 定制版可能只显示品牌名。
+        Kind::Feishu => &[
+            "润工作3.0", "润工作", "rwork3.0", "rwork", "飞书", "feishu", "lark",
+        ],
+        Kind::DingTalk => &["钉钉", "dingtalk"],
     };
     for &base in bases {
         let Some(extra) = s.strip_prefix(base).or_else(|| s.strip_suffix(base)) else {
@@ -747,6 +773,10 @@ fn parse_title(kind: Kind, s: &str) -> Option<u32> {
                 }
             }
         }
+    }
+    // 飞书系/钉钉标题可能附带会话名或组织名，进程路径已严格校验，出现品牌名即可视为有效。
+    if matches!(kind, Kind::Feishu | Kind::DingTalk) && bases.iter().any(|base| s.contains(base)) {
+        return Some(0);
     }
     None
 }
@@ -837,9 +867,50 @@ fn titles_and_paths() {
     assert!(!Kind::WeChat.matches_path(std::path::Path::new(r"C:\FakeWeixin.exe")));
     assert!(Kind::Qq.matches_path(std::path::Path::new(r"D:\QQ\qq.EXE")));
     assert!(!Kind::Qq.matches_path(std::path::Path::new(r"D:\QQ\QQMusic.exe")));
+    for (s, n) in [
+        ("润工作3.0", 0),
+        ("润工作3.0 (7)", 7),
+        ("润工作（99+）", 99),
+        ("飞书", 0),
+        ("Lark (5)", 5),
+    ] {
+        assert_eq!(parse_title(Kind::Feishu, s), Some(n));
+        assert_eq!(parse_title(Kind::Qq, s), None);
+    }
+    assert_eq!(parse_title(Kind::Feishu, "润工作3.0 - 研发中心"), Some(0));
+    assert_eq!(parse_title(Kind::Feishu, "Lark - 团队"), Some(0));
+    assert!(parse_title(Kind::Feishu, "微信").is_none());
+    assert!(Kind::Feishu.matches_path(std::path::Path::new(
+        r"D:\software\Rwork3.0\app\Rwork3.0.exe"
+    )));
+    assert!(Kind::Feishu.matches_path(std::path::Path::new(r"C:\Lark\Lark.exe")));
+    assert!(!Kind::Feishu.matches_path(std::path::Path::new(r"D:\QQ\QQ.exe")));
+    for (s, n) in [("钉钉", 0), ("钉钉 (3)", 3), ("DingTalk（99+）", 99)] {
+        assert_eq!(parse_title(Kind::DingTalk, s), Some(n));
+    }
+    assert_eq!(parse_title(Kind::DingTalk, "钉钉 - 研发中心"), Some(0));
+    assert!(parse_title(Kind::DingTalk, "微信").is_none());
+    assert!(Kind::DingTalk.matches_path(std::path::Path::new(
+        r"D:\software\DingDing\main\current\DingTalk.exe"
+    )));
+    assert!(!Kind::DingTalk.matches_path(std::path::Path::new(
+        r"D:\software\DingDing\DingtalkLauncher.exe"
+    )));
 }
 
 // 只查询程序路径和启动时间，不请求读取进程内存的权限。
+unsafe fn process_image_path(pid: u32) -> Option<PathBuf> {
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut path = [0; 1024];
+    let mut len = path.len() as u32;
+    let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0;
+    CloseHandle(process);
+    ok.then(|| PathBuf::from(OsString::from_wide(&path[..len as usize])))
+}
+
 unsafe fn identity(kind: Kind, w: HWND, pid: u32) -> Option<(String, u64)> {
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if process.is_null() {
@@ -861,12 +932,41 @@ unsafe fn identity(kind: Kind, w: HWND, pid: u32) -> Option<(String, u64)> {
         return None;
     }
     let ts = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
-    // 保留旧微信配置键。QQ 的不同主窗口可以共用同一个进程和线程。
+    // 保留旧微信配置键。QQ/飞书/钉钉的不同主窗口可以共用同一个进程和线程。
     let key = match kind {
         Kind::WeChat => format!("{pid}-{ts:016x}"),
         Kind::Qq => format!("qq-{pid}-{ts:016x}-{w:p}"),
+        Kind::Feishu => format!("feishu-{pid}-{ts:016x}-{w:p}"),
+        Kind::DingTalk => format!("dingtalk-{pid}-{ts:016x}-{w:p}"),
     };
     Some((key, ts))
+}
+
+// 飞书系按主程序名与窗口标题识别具体品牌；其余平台使用 Kind 默认名称。
+unsafe fn display_label(kind: Kind, pid: u32, w: HWND) -> &'static str {
+    if kind != Kind::Feishu {
+        return kind.label();
+    }
+    let exe = process_image_path(pid)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if exe.starts_with("rwork") {
+        return "润工作";
+    }
+    if exe.starts_with("lark") {
+        return "Lark";
+    }
+    let mut buf = [0u16; 96];
+    let len = read_window_text_nonblocking(w, &mut buf);
+    let title = String::from_utf16_lossy(&buf[..len]);
+    if title.contains("润工作") {
+        return "润工作";
+    }
+    if title.to_lowercase().contains("lark") {
+        return "Lark";
+    }
+    "飞书"
 }
 
 unsafe fn window_kind(w: HWND) -> Option<Kind> {
@@ -884,12 +984,26 @@ unsafe fn window_kind(w: HWND) -> Option<Kind> {
     let kind = if (class.starts_with("Qt") && class.ends_with("QWindowIcon"))
         || class == "WeChatMainWndForPC"
     {
-        Kind::WeChat
+        // 微信 4.x 与钉钉都是 Qt 窗口，用进程主程序名区分，绝不能按类名一律认作微信。
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        match process_image_path(pid) {
+            Some(path) if Kind::WeChat.matches_path(&path) => Kind::WeChat,
+            Some(path) if Kind::DingTalk.matches_path(&path) => Kind::DingTalk,
+            _ => return None,
+        }
     } else if class == "Chrome_WidgetWin_1"
         && style & (WS_THICKFRAME | WS_MAXIMIZEBOX) == (WS_THICKFRAME | WS_MAXIMIZEBOX)
         && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null()).is_null()
     {
-        Kind::Qq
+        // QQ 与飞书系 Electron 客户端窗口结构相同，用进程主程序名区分。
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        match process_image_path(pid) {
+            Some(path) if Kind::Feishu.matches_path(&path) => Kind::Feishu,
+            Some(path) if Kind::Qq.matches_path(&path) => Kind::Qq,
+            _ => return None,
+        }
     } else {
         return None;
     };
@@ -923,6 +1037,7 @@ pub unsafe fn discover() -> Vec<Client> {
                     id: next_client_id(),
                     generation: next_generation(),
                     kind,
+                    label: display_label(kind, pid, w),
                     hwnd: w,
                     pid,
                     start_time,
@@ -1061,7 +1176,7 @@ pub enum ControlAction {
 impl Client {
     pub fn name(&self) -> String {
         if self.note.is_empty() {
-            format!("{} {}", self.kind.label(), self.number)
+            format!("{} {}", self.label, self.number)
         } else {
             self.note.clone()
         }
@@ -1177,7 +1292,7 @@ impl Client {
             self.failed = Some(msg);
             return Err(msg);
         }
-        // QQ NT 通常为 PMv1。只在创建本进程的容器时临时切换线程上下文。
+        // QQ NT 通常为 PMv1，润工作为 PMv2；只在创建本进程的容器时临时切换线程上下文。
         let dpi = GetWindowDpiAwarenessContext(w);
         let previous = if self.kind == Kind::Qq
             && AreDpiAwarenessContextsEqual(dpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) != 0
@@ -1224,6 +1339,8 @@ impl Client {
             match self.kind {
                 Kind::WeChat => PANE_KIND_WECHAT,
                 Kind::Qq => PANE_KIND_QQ,
+                Kind::Feishu => PANE_KIND_FEISHU,
+                Kind::DingTalk => PANE_KIND_DINGTALK,
             },
         );
         let orig_parent = GetParent(w);
@@ -1251,7 +1368,7 @@ impl Client {
             cbSize: size_of::<GUITHREADINFO>() as _,
             ..Default::default()
         };
-        if self.kind != Kind::Qq
+        if !self.kind.chromium()
             && GetGUIThreadInfo(GetWindowThreadProcessId(w, null_mut()), &mut gui) != 0
             && IsChild(w, gui.hwndFocus) != 0
         {
@@ -1263,7 +1380,7 @@ impl Client {
         // Chromium (QQ NT) 仅对顶层窗口处理 WM_ACTIVATE；接入加上 WS_CHILD 后再发会被忽略。
         // 趁 QQ 仍是顶层窗口且宿主（或其弹窗）持有前台时，借助临时 AttachThreadInput + SetActiveWindow
         // 同步完成一次真实顶层激活（此时 GetActiveWindow() == w），使 InputMethodWinTSF::OnFocus 恢复。
-        let prev_fg = if self.kind == Kind::Qq
+        let prev_fg = if self.kind.chromium()
             && IsWindowVisible(host) != 0
             && IsIconic(host) == 0
             && IsWindowVisible(w) != 0
@@ -1378,7 +1495,7 @@ impl Client {
         Err(msg)
     }
     pub unsafe fn hide_qq_tab(&self, taskbar: &mut notify::TaskbarBadge, force: bool) {
-        if self.kind != Kind::Qq || self.embedded.is_none() || !self.valid() {
+        if !self.kind.chromium() || self.embedded.is_none() || !self.valid() {
             return;
         }
         let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
@@ -1490,7 +1607,7 @@ impl Client {
                             RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
                         );
                     }
-                    if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
+                    if self.kind.chromium() && IsWindowVisible(self.hwnd) != 0 {
                         taskbar.set_tab(self.hwnd, true);
                     }
                 }
@@ -1537,7 +1654,7 @@ impl Client {
         };
         // 新接入的 QQ 先在当前账号后方按实际尺寸显示一次，初始化 D3D 子窗。
         // 等下一次采样再移入独立表面，不激活 QQ，也不改变选中的账号。
-        if self.kind == Kind::Qq
+        if self.kind.chromium()
             && live
             && !selected
             && !e.parked
@@ -1551,7 +1668,7 @@ impl Client {
             false
         } else {
             match self.kind {
-                Kind::Qq => {
+                Kind::Qq | Kind::Feishu => {
                     if has_child(w!("Intermediate D3D Window")) {
                         e.gpu_child_missing_since = None;
                         true
@@ -1571,6 +1688,8 @@ impl Client {
                     has_child(w!("MMUIRenderSubWindowHW"))
                         || (!live && has_child(w!("MMUIRenderSubWindow")))
                 }
+                // 钉钉由 Qt 直接绘制在主窗口客户区，没有独立渲染子窗；非当前页时离屏停靠。
+                Kind::DingTalk => true,
             }
         };
         if !park {
@@ -1601,7 +1720,7 @@ impl Client {
         if GetClientRect(self.hwnd, &mut r) == 0 || r.right < 100 || r.bottom < 100 {
             return SurfaceSync::Unchanged;
         }
-        let (width, height) = if self.kind == Kind::Qq {
+        let (width, height) = if self.kind.chromium() {
             // 直接最小化时宿主客户区为零，保留已排好的大小。隐藏自启则取正常布局。
             let mut pane = RECT::default();
             GetClientRect(e.pane, &mut pane);
@@ -1700,7 +1819,7 @@ impl Client {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        if self.kind == Kind::Qq {
+        if self.kind.chromium() {
             self.fit_child();
             RedrawWindow(
                 self.hwnd,
@@ -1777,7 +1896,7 @@ impl Client {
         let mut pane_r = RECT::default();
         // 新容器在首次布局前为 1×1 占位尺寸，禁止按占位尺寸缩放客户端。
         if e.hidden_by_close
-            || (self.parked() && self.kind != Kind::Qq)
+            || (self.parked() && !self.kind.chromium())
             || !self.valid()
             || GetWindowRect(e.pane, &mut pane_r) == 0
             || pane_r.right - pane_r.left <= 1
@@ -2078,7 +2197,7 @@ impl Client {
             return false;
         }
         let cur = GetFocus();
-        if self.kind == Kind::Qq {
+        if self.kind.chromium() {
             if cur == self.hwnd || (!cur.is_null() && IsChild(self.hwnd, cur) != 0) {
                 return true;
             }
@@ -2107,7 +2226,7 @@ impl Client {
             // 避免微信 Qt 误以为自身仍在活跃前台而吞掉新消息红点或停止闪烁原生托盘。
             // QQ (Chromium) 带 WS_CHILD 后 IsTopLevelWindow 为 false，避免误发 WA_INACTIVE 干扰其激活态。
             PostMessageW(self.hwnd, WM_NCACTIVATE, 0, 0);
-            if self.kind != Kind::Qq {
+            if !self.kind.chromium() {
                 PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
             }
         }
@@ -2134,8 +2253,8 @@ impl Client {
             return;
         }
         let focused = self.focus_embedded();
-        if self.kind == Kind::Qq {
-            // 切忌在 GetFocus() != qq 时发 WM_ACTIVATE(WA_ACTIVE)，否则可能触发 Chromium TSFBridge::client_ 死锁。
+        if self.kind.chromium() {
+            // 切忌在 GetFocus() != Chromium 窗口时发 WM_ACTIVATE(WA_ACTIVE)，否则可能触发 Chromium TSFBridge::client_ 死锁。
             if focused {
                 PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
             }
@@ -2162,6 +2281,8 @@ pub fn parse_account_name(kind: Kind, raw: &str) -> Option<String> {
     let prefix = match kind {
         Kind::WeChat => "wechat:account:",
         Kind::Qq => "qq:account:",
+        Kind::Feishu => "feishu:account:",
+        Kind::DingTalk => "dingtalk:account:",
     };
     Some(format!("{prefix}{name}"))
 }
@@ -2701,6 +2822,12 @@ unsafe fn probe_account(
                 .ok()?;
             card.FindFirst(TreeScope_Descendants, &cond).ok()
         }),
+        // 飞书系（润工作/飞书/Lark）Chromium 默认未开放 UIA 树，账号名与头像改用像素采样兜底。
+        Kind::Feishu => None,
+        // 钉钉 Qt 树可访问：左侧身份按钮 Name 即昵称，头像标签是 45×45 的 QLabel。
+        Kind::DingTalk => {
+            find_by_class_aid_suffix(uia, &root, "QPushButton", "navigator_identity_view")
+        }
     }?;
     if kind == Kind::WeChat && target.CurrentProcessId().ok()? != root.CurrentProcessId().ok()? {
         return None;
@@ -2713,20 +2840,25 @@ unsafe fn probe_account(
         return Some((account, None));
     }
     // QQ 优先定位头像容器内的纯图像子元素，避开外层容器角落的状态图标；微信直接取 ContactHeadView。
-    let avatar_rect = if kind == Kind::Qq {
-        let img_el = find_by_class(&target, "avatar-span").or_else(|| {
-            let val = variant_i4(UIA_ImageControlTypeId.0);
-            let cond = uia
-                .CreatePropertyCondition(UIA_ControlTypePropertyId, &val)
-                .ok()?;
-            target.FindFirst(TreeScope_Descendants, &cond).ok()
-        });
-        img_el
+    let avatar_rect = match kind {
+        Kind::Qq => {
+            let img_el = find_by_class(&target, "avatar-span").or_else(|| {
+                let val = variant_i4(UIA_ImageControlTypeId.0);
+                let cond = uia
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &val)
+                    .ok()?;
+                target.FindFirst(TreeScope_Descendants, &cond).ok()
+            });
+            img_el
+                .and_then(|el| el.CurrentBoundingRectangle().ok())
+                .filter(|r| (r.right - r.left) >= 18 && (r.bottom - r.top) >= 18)
+                .or_else(|| target.CurrentBoundingRectangle().ok())
+        }
+        // 身份按钮本身是 175×67 的宽条，必须取其中的正方形头像标签。
+        Kind::DingTalk => find_by_class_aid_suffix(uia, &root, "QLabel", "identity_avatar")
             .and_then(|el| el.CurrentBoundingRectangle().ok())
-            .filter(|r| (r.right - r.left) >= 18 && (r.bottom - r.top) >= 18)
-            .or_else(|| target.CurrentBoundingRectangle().ok())
-    } else {
-        target.CurrentBoundingRectangle().ok()
+            .or_else(|| target.CurrentBoundingRectangle().ok()),
+        _ => target.CurrentBoundingRectangle().ok(),
     };
     let avatar = avatar_rect.and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen));
     if avatar.is_some() && kind == Kind::WeChat
@@ -2754,6 +2886,36 @@ unsafe fn find_by_str_prop(
     let _ = VariantClear(&mut val);
     cond.ok()
         .and_then(|c| el.FindFirst(TreeScope_Descendants, &c).ok())
+}
+
+// 钉钉的自动化 ID 带完整窗口路径前缀，只按类名 + ID 后缀定位导航身份与头像。
+unsafe fn find_by_class_aid_suffix(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    class_name: &str,
+    aid_suffix: &str,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    use windows::Win32::System::Variant::VariantClear;
+    use windows::Win32::UI::Accessibility::{TreeScope_Descendants, UIA_ClassNamePropertyId};
+    let mut val = variant_bstr(class_name);
+    let cond = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &val);
+    let _ = VariantClear(&mut val);
+    let all = cond
+        .ok()
+        .and_then(|c| el.FindAll(TreeScope_Descendants, &c).ok())?;
+    let len = all.Length().ok()?.min(64);
+    for idx in 0..len {
+        let Ok(item) = all.GetElement(idx) else {
+            continue;
+        };
+        if item
+            .CurrentAutomationId()
+            .is_ok_and(|id| id.to_string().ends_with(aid_suffix))
+        {
+            return Some(item);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -2947,11 +3109,8 @@ unsafe fn activate_uia_element(
                         return true;
                     }
                 }
-                if let Ok(br) = el.CurrentBoundingRectangle() {
-                    if post_client_click(hwnd, br, cancel_gen, scope) {
-                        return true;
-                    }
-                }
+                // 绝不对真实微信投递合成坐标点击：Qt 会话列表会残留按压/滚动状态，
+                // 表现为该账号的会话列表既不能滚动也点不动。只保留无副作用的 UIA 调用。
             }
             return true;
         }
@@ -2973,19 +3132,23 @@ unsafe fn activate_uia_element(
     if !focus_gen_active(cancel_gen) {
         return false;
     }
-    if let Ok(br) = el.CurrentBoundingRectangle() {
-        let click_target = if kind == Kind::Qq {
-            let sub = FindWindowExW(hwnd, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null());
-            if sub.is_null() {
-                hwnd
+    // 微信只走 UIA 选择/默认动作，不再投递合成点击（见上）。
+    if kind != Kind::WeChat {
+        if let Ok(br) = el.CurrentBoundingRectangle() {
+            let click_target = if kind.chromium() {
+                let sub =
+                    FindWindowExW(hwnd, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null());
+                if sub.is_null() {
+                    hwnd
+                } else {
+                    sub
+                }
             } else {
-                sub
+                hwnd
+            };
+            if post_client_click(click_target, br, cancel_gen, scope) {
+                return true;
             }
-        } else {
-            hwnd
-        };
-        if post_client_click(click_target, br, cancel_gen, scope) {
-            return true;
         }
     }
     if !focus_gen_active(cancel_gen) {
@@ -3128,14 +3291,12 @@ unsafe fn ensure_wechat_session_list(
     let mut val = variant_bstr("mmui::XTabBarItem");
     let cond = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &val);
     let _ = VariantClear(&mut val);
-    let click_and_wait = |btn: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-                          br: windows::Win32::Foundation::RECT| {
+    let click_and_wait = |btn: &windows::Win32::UI::Accessibility::IUIAutomationElement| {
         if !focus_gen_active(cancel_gen) {
             return None;
         }
-        if !post_client_click(hwnd, br, cancel_gen, scope) {
-            activate_uia_element(scope, Kind::WeChat, btn, cancel_gen);
-        }
+        // 切回消息页同样只使用 UIA 动作，避免合成点击打乱 Qt 会话列表的输入状态。
+        activate_uia_element(scope, Kind::WeChat, btn, cancel_gen);
         // 热态切页约 80ms，从离屏恢复略慢；按 40ms 步进轮询至多 320ms 等待 session_list 就绪。
         for _ in 0..8 {
             if !sleep_until_cancel(40, cancel_gen) {
@@ -3170,15 +3331,15 @@ unsafe fn ensure_wechat_session_list(
             }
             let name = btn.CurrentName().map(|s| s.to_string()).unwrap_or_default();
             if is_wechat_chat_tab_name(&name) {
-                return click_and_wait(&btn, br);
+                return click_and_wait(&btn);
             }
             if br.top < best_y {
                 best_y = br.top;
-                fallback = Some((btn, br));
+                fallback = Some(btn);
             }
         }
-        if let Some((btn, br)) = fallback {
-            return click_and_wait(&btn, br);
+        if let Some(btn) = fallback {
+            return click_and_wait(&btn);
         }
     }
     None
@@ -3556,6 +3717,149 @@ unsafe fn focus_qq_unread(
     None
 }
 
+// 无 UIA 会话列表的客户端（飞书系/钉钉）按固定几何扫描可见会话行。
+#[derive(Clone, Copy)]
+struct PixelList {
+    // 列表左边界、宽度、首行顶部、行高，单位 DIP。
+    left: i32,
+    width: i32,
+    top: i32,
+    pitch: i32,
+    // 行内红色数字角标相对行矩形的偏移（DIP），负值表示从行右/下边缘回退。
+    badge: (i32, i32, i32, i32),
+    // 点击行时相对行左上角的偏移（DIP）。
+    click: (i32, i32),
+    // 左侧「消息」导航项中心（DIP）。
+    nav: (i32, i32),
+}
+
+fn pixel_list(kind: Kind) -> Option<PixelList> {
+    match kind {
+        // 润工作（120 DPI、未最大化时实测客户区）：左侧导航 0..约 215、模块栏至 228 DIP，
+        // 会话列表自 228 DIP 起、宽约 360 DIP；行高约 62 DIP，首行顶部约 208 DIP。
+        // 头像在行左 +8 DIP，未读数字角标位于头像右上角（行左 +34..62 DIP）。
+        Kind::Feishu => Some(PixelList {
+            left: 228,
+            width: 360,
+            top: 208,
+            pitch: 62,
+            badge: (34, 6, 62, 28),
+            click: (85, 22),
+            nav: (100, 120),
+        }),
+        // 钉钉（120 DPI 实测）：导航 0..175px、列表 180..480px（144 DIP 起、宽 240 DIP）；
+        // 标题栏 50px，首行顶部约 90 DIP，行高约 60 DIP；未读数量角标在行尾右侧。
+        Kind::DingTalk => Some(PixelList {
+            left: 144,
+            width: 240,
+            top: 92,
+            pitch: 60,
+            badge: (-52, 20, -6, 52),
+            click: (72, 30),
+            nav: (70, 119),
+        }),
+        _ => None,
+    }
+}
+
+unsafe fn pixel_visible_rows(hwnd: HWND, kind: Kind) -> Vec<(i32, i32, i32, i32)> {
+    let Some(list) = pixel_list(kind) else {
+        return Vec::new();
+    };
+    let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    let mut cr = RECT::default();
+    if GetClientRect(hwnd, &mut cr) == 0 || cr.right <= 0 || cr.bottom <= 0 {
+        return Vec::new();
+    }
+    let left = px(list.left);
+    let right = (left + px(list.width)).min(cr.right);
+    let top = px(list.top);
+    let pitch = px(list.pitch);
+    if right <= left + px(70) || pitch <= px(28) {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let mut y = top;
+    while y + px(28) <= cr.bottom && rows.len() < 12 {
+        rows.push((left, y, right, (y + pitch).min(cr.bottom)));
+        y += pitch;
+    }
+    rows
+}
+
+unsafe fn pixel_click_client(scope: ClickScope, cx: i32, cy: i32, cancel_gen: u64) -> bool {
+    let mut pt = POINT { x: cx, y: cy };
+    if ClientToScreen(scope.hwnd, &mut pt) == 0 {
+        return false;
+    }
+    let br = windows::Win32::Foundation::RECT {
+        left: pt.x - 2,
+        top: pt.y - 2,
+        right: pt.x + 2,
+        bottom: pt.y + 2,
+    };
+    // 飞书系的 Chromium 渲染子窗处于隐藏状态、钉钉直接由 Qt 绘制，坐标点击都投递到主窗口客户区。
+    post_client_click(scope.hwnd, br, cancel_gen, scope)
+}
+
+// 飞书系/钉钉未开放会话列表 UIA，按像素识别行内红色数字角标，再向主窗口投递合成点击。
+unsafe fn focus_pixel_unread(
+    scope: ClickScope,
+    kind: Kind,
+    after_current: bool,
+    last_pos: Option<usize>,
+    templates: &mut Option<badge::Templates>,
+    cancel_gen: u64,
+) -> Option<usize> {
+    let hwnd = scope.hwnd;
+    let list = pixel_list(kind)?;
+    if !focus_gen_active(cancel_gen) {
+        return None;
+    }
+    let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    let rows = pixel_visible_rows(hwnd, kind);
+    if rows.is_empty() {
+        return None;
+    }
+    let start = if after_current {
+        last_pos.map(|p| p + 1).unwrap_or(0)
+    } else {
+        0
+    };
+    let tmpl = templates.get_or_insert_with(|| badge::Templates::build());
+    let mut found = if start < rows.len() {
+        badge::find_row_badge(hwnd, &rows[start..], list.badge, tmpl).map(|i| start + i)
+    } else {
+        None
+    };
+    if found.is_none() && !after_current && focus_gen_active(cancel_gen) {
+        // 可能停留在日历/云文档/工作台等其它模块：先点左侧「消息」导航，再复查列表。
+        if pixel_click_client(scope, px(list.nav.0), px(list.nav.1), cancel_gen) {
+            if !sleep_until_cancel(140, cancel_gen) {
+                return None;
+            }
+            if focus_gen_active(cancel_gen) {
+                found = badge::find_row_badge(hwnd, &rows, list.badge, tmpl);
+            }
+        }
+    }
+    let idx = found?;
+    if !focus_gen_active(cancel_gen) {
+        return None;
+    }
+    let (l, t, _, _) = rows[idx];
+    // 点击行内文字区域（避开头像资料卡）：飞书行左 +37 DIP，钉钉行左 +72 DIP。
+    if pixel_click_client(scope, l + px(list.click.0), t + px(list.click.1), cancel_gen) {
+        if !sleep_until_cancel(60, cancel_gen) {
+            return Some(idx);
+        }
+        return Some(idx);
+    }
+    None
+}
+
 unsafe fn focus_unread_with_retry(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     host: HWND,
@@ -3591,6 +3895,9 @@ unsafe fn focus_unread_with_retry(
                 focus_wechat_unread(uia, scope, after_current, last_pos, templates, cancel_gen)
             }
             Kind::Qq => focus_qq_unread(uia, scope, after_current, last_pos, cancel_gen),
+            Kind::Feishu | Kind::DingTalk => {
+                focus_pixel_unread(scope, kind, after_current, last_pos, templates, cancel_gen)
+            }
         };
         if let Some(pos) = found {
             return Some(Some(pos));

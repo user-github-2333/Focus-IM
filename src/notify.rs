@@ -443,6 +443,11 @@ pub unsafe fn tray_owner(clients: &[Client], w: HWND) -> Option<usize> {
     let name = class(w);
     let kind = if name == "Electron_NotifyIconHostWindow" {
         Kind::Qq
+    } else if name == "Lark_StatusTrayWindow" || name == "Chrome_StatusTrayWindow" {
+        Kind::Feishu
+    } else if name == "CTrayUIMgr_ClassName" {
+        // 钉钉托盘宿主（同进程隐藏窗口，标题「钉钉」）。
+        Kind::DingTalk
     } else if name.ends_with("TrayIconMessageWindowClass") {
         Kind::WeChat
     } else {
@@ -510,8 +515,17 @@ unsafe fn reg_string(parent: HKEY, subkey: *const u16, value: *const u16) -> Opt
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
-// 分开读取微信的 IconGuid 和 QQ 的 UID，不能按托盘排列顺序混用。
-unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
+#[derive(Default)]
+struct TrayIds {
+    wechat: Vec<GUID>,
+    qq: Vec<u32>,
+    feishu: Vec<u32>,
+    dingtalk: Vec<u32>,
+}
+
+// 分开读取微信的 IconGuid 和各平台托盘图标的 UID，不能按托盘排列顺序混用。
+unsafe fn tray_ids() -> TrayIds {
+    let mut ids = TrayIds::default();
     let mut root: HKEY = null_mut();
     if RegOpenKeyExW(
         HKEY_CURRENT_USER,
@@ -521,10 +535,8 @@ unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
         &mut root,
     ) != 0
     {
-        return (Vec::new(), Vec::new());
+        return ids;
     }
-    let mut out = Vec::new();
-    let mut qq = Vec::new();
     let mut index = 0u32;
     loop {
         let mut name = [0u16; 128];
@@ -546,7 +558,17 @@ unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
         let Some(exe) = reg_string(root, name.as_ptr(), w!("ExecutablePath")) else {
             continue;
         };
-        if Kind::Qq.matches_path(Path::new(&exe)) {
+        let path = Path::new(&exe);
+        let tray_bucket = if Kind::Qq.matches_path(path) {
+            Some(&mut ids.qq)
+        } else if Kind::Feishu.matches_path(path) {
+            Some(&mut ids.feishu)
+        } else if Kind::DingTalk.matches_path(path) {
+            Some(&mut ids.dingtalk)
+        } else {
+            None
+        };
+        if let Some(bucket) = tray_bucket {
             let mut uid = 0u32;
             if RegGetValueW(
                 root,
@@ -557,29 +579,29 @@ unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
                 (&mut uid as *mut u32).cast(),
                 &mut 4,
             ) == 0
-                && !qq.contains(&uid)
+                && !bucket.contains(&uid)
             {
-                qq.push(uid);
+                bucket.push(uid);
             }
         }
-        if !Kind::WeChat.matches_path(Path::new(&exe)) {
+        if !Kind::WeChat.matches_path(path) {
             continue;
         }
         if let Some(guid) =
             reg_string(root, name.as_ptr(), w!("IconGuid")).and_then(|s| parse_guid(&s))
         {
-            if !out.iter().any(|g: &GUID| {
+            if !ids.wechat.iter().any(|g: &GUID| {
                 g.data1 == guid.data1
                     && g.data2 == guid.data2
                     && g.data3 == guid.data3
                     && g.data4 == guid.data4
             }) {
-                out.push(guid);
+                ids.wechat.push(guid);
             }
         }
     }
     RegCloseKey(root);
-    (out, qq)
+    ids
 }
 
 #[derive(Clone, Copy)]
@@ -598,11 +620,18 @@ impl TrayClient {
     }
 }
 
-// QQ 的图标属于 Electron 托盘窗口。线程或图标不唯一时只依赖窗口自己的角标。
-unsafe fn qq_tray_rect_snap(c: TrayClient, clients: &[TrayClient], uids: &[u32]) -> Option<RECT> {
+// QQ/飞书系的图标属于 Electron/Chromium 托盘宿主窗口，钉钉是 CTrayUIMgr_ClassName 隐藏窗口。
+// 线程或图标不唯一时只依赖窗口自己的角标。
+unsafe fn chromium_tray_rect_snap(
+    c: TrayClient,
+    clients: &[TrayClient],
+    uids: &[u32],
+    owner_class: &str,
+) -> Option<RECT> {
     unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
-        if class(w) == "Electron_NotifyIconHostWindow" {
-            (*(data as *mut Vec<HWND>)).push(w);
+        let (name, out) = &mut *(data as *mut (&str, Vec<HWND>));
+        if class(w) == *name {
+            out.push(w);
         }
         1
     }
@@ -611,13 +640,15 @@ unsafe fn qq_tray_rect_snap(c: TrayClient, clients: &[TrayClient], uids: &[u32])
     if thread == 0 {
         return None;
     }
-    EnumThreadWindows(thread, Some(visit), &mut owners as *mut _ as _);
+    let mut data = (owner_class, owners);
+    EnumThreadWindows(thread, Some(visit), &mut data as *mut _ as _);
+    owners = data.1;
     let [owner] = owners.as_slice() else {
         return None;
     };
     let owner_thread = GetWindowThreadProcessId(*owner, null_mut());
     let mut matches = clients.iter().filter(|other| {
-        other.kind == Kind::Qq
+        other.kind == c.kind
             && GetWindowThreadProcessId(other.hwnd as HWND, null_mut()) == owner_thread
             && other.alive()
     });
@@ -852,7 +883,8 @@ unsafe fn tray_pixels(mut rect: RECT, kind: Kind) -> Option<usize> {
     if !is_taskbar_surface(center) || is_overflow_button(rect) {
         return None;
     }
-    if kind == Kind::Qq {
+    // 钉钉托盘托盘矩形同 Chromium 一样是贴边槽位（40×60），只取居中图标区域。
+    if kind.chromium() || kind == Kind::DingTalk {
         let side = w.min(h) * 5 / 8;
         if side < 10 {
             return None;
@@ -892,7 +924,7 @@ unsafe fn tray_pixels(mut rect: RECT, kind: Kind) -> Option<usize> {
             GdiFlush();
             let pixels = std::slice::from_raw_parts(ptr.cast::<u32>(), (w * h) as usize);
             result = Some(match kind {
-                Kind::Qq => qq_ink(pixels, w as usize),
+                Kind::Qq | Kind::Feishu | Kind::DingTalk => qq_ink(pixels, w as usize),
                 Kind::WeChat => pixels
                     .iter()
                     .filter(|p| {
@@ -998,8 +1030,7 @@ impl TrayFlash {
         let shared = Arc::new((Mutex::new(TrayFlashShared::default()), Condvar::new()));
         let bg = Arc::clone(&shared);
         std::thread::spawn(move || unsafe {
-            let mut guids: Vec<GUID> = Vec::new();
-            let mut qq_uids: Vec<u32> = Vec::new();
+            let mut ids = TrayIds::default();
             let mut guids_at: Option<Instant> = None;
             let (lock, cvar) = &*bg;
             loop {
@@ -1024,15 +1055,47 @@ impl TrayFlash {
                     if need_refresh
                         || guids_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                     {
-                        (guids, qq_uids) = tray_ids();
+                        ids = tray_ids();
                         guids_at = Some(Instant::now());
                     }
-                    let mut rects = wechat_tray_rects_snap(&clients, &guids);
+                    let mut rects = wechat_tray_rects_snap(&clients, &ids.wechat);
                     for &c in clients
                         .iter()
                         .filter(|c| c.kind == Kind::Qq && c.embedded && c.alive())
                     {
-                        if let Some(r) = qq_tray_rect_snap(c, &clients, &qq_uids) {
+                        if let Some(r) = chromium_tray_rect_snap(
+                            c,
+                            &clients,
+                            &ids.qq,
+                            "Electron_NotifyIconHostWindow",
+                        ) {
+                            rects.push((c.number, r));
+                        }
+                    }
+                    for &c in clients
+                        .iter()
+                        .filter(|c| c.kind == Kind::Feishu && c.embedded && c.alive())
+                    {
+                        // 飞书系托盘宿主有时是 Lark_StatusTrayWindow，有时退化为 Chromium 原生窗口。
+                        let found = ["Lark_StatusTrayWindow", "Chrome_StatusTrayWindow"]
+                            .into_iter()
+                            .find_map(|owner| {
+                                chromium_tray_rect_snap(c, &clients, &ids.feishu, owner)
+                            });
+                        if let Some(r) = found {
+                            rects.push((c.number, r));
+                        }
+                    }
+                    for &c in clients
+                        .iter()
+                        .filter(|c| c.kind == Kind::DingTalk && c.embedded && c.alive())
+                    {
+                        if let Some(r) = chromium_tray_rect_snap(
+                            c,
+                            &clients,
+                            &ids.dingtalk,
+                            "CTrayUIMgr_ClassName",
+                        ) {
                             rects.push((c.number, r));
                         }
                     }
@@ -1068,7 +1131,7 @@ impl TrayFlash {
                         let mut new_updates = Vec::new();
                         for &c in clients
                             .iter()
-                            .filter(|c| c.kind == Kind::Qq && c.embedded)
+                            .filter(|c| (c.kind.chromium() || c.kind == Kind::DingTalk) && c.embedded)
                         {
                             if !rects.iter().any(|&(number, _)| number == c.number) {
                                 if let Some(pos) =

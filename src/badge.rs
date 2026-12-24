@@ -305,7 +305,12 @@ impl Request {
         let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
         let mut pt = POINT {
             x: 40 * dpi / 96,
-            y: (if self.kind == Kind::Qq { 55 } else { 80 }) * dpi / 96,
+            y: match self.kind {
+                Kind::Qq => 55 * dpi / 96,
+                // 飞书系与钉钉左侧「消息」导航行都位于约 120 DIP 高处。
+                Kind::Feishu | Kind::DingTalk => 120 * dpi / 96,
+                Kind::WeChat => 80 * dpi / 96,
+            },
         };
         IsWindowVisible(pane) != 0
             && IsIconic(root) == 0
@@ -619,6 +624,11 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
         Kind::WeChat => (px(20), px(56), px(76), px(124)),
         // QQ NT 96 DPI 的消息角标中心约 (42, 55)，位于微信采样范围上方。
         Kind::Qq => (px(20), px(40), px(64), px(74)),
+        // 润工作左侧「消息」导航项角标位于约 (171, 125) DIP；
+        // 宽度截到 190 DIP，避开右侧模块栏里同样显示数字的图标角标。
+        Kind::Feishu => (px(0), px(78), px(190), px(96)),
+        // 钉钉左侧「消息」导航项在 120 DPI 下约 (10,128)-(165,170) 物理像素。
+        Kind::DingTalk => (px(0), px(98), px(140), px(60)),
     };
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
@@ -676,6 +686,10 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     let result = match kind {
         Kind::Qq if allow_full => composed(),
         Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
+        Kind::Feishu | Kind::DingTalk if allow_full => {
+            composed().or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
+        }
+        Kind::Feishu | Kind::DingTalk => capture(w, PW_CLIENTONLY, 0, 0),
         Kind::WeChat => find_render_subwindow(w)
             .and_then(|(sub, ox, oy)| capture(sub, PW_CLIENTONLY, ox, oy))
             .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
@@ -767,6 +781,18 @@ pub(crate) unsafe fn find_wechat_badge_row(
     rows: &[(i32, i32, i32, i32)],
     templates: &Templates,
 ) -> Option<usize> {
+    // 实测微信 4.x 会话头像右上角角标中心在相对行左上角 (48, 14) DIP；避开 y>=28 头像中下部图案。
+    find_row_badge(w, rows, (34, 3, 66, 26), templates)
+}
+
+// 按行矩形与角标相对偏移采样红色数字角标。偏移为 DIP，负值表示从行右/下边缘回退，
+// 便于适配徽标在行尾（钉钉）而不是头像右上角（微信/飞书）的客户端。
+pub(crate) unsafe fn find_row_badge(
+    w: HWND,
+    rows: &[(i32, i32, i32, i32)],
+    badge: (i32, i32, i32, i32),
+    templates: &Templates,
+) -> Option<usize> {
     if rows.is_empty() {
         return None;
     }
@@ -778,12 +804,14 @@ pub(crate) unsafe fn find_wechat_badge_row(
     let px = |n: i32| (n * dpi + 48) / 96;
     let mut boxes = Vec::with_capacity(rows.len());
     let (mut min_l, mut min_t, mut max_r, mut max_b) = (i32::MAX, i32::MAX, 0i32, 0i32);
+    let (dx0, dy0, dx1, dy1) = badge;
     for &(l, t, r, b) in rows {
-        // 实测微信 4.x 会话头像右上角角标中心在相对行左上角 (48, 14) DIP；避开 y>=28 头像中下部图案。
-        let bl = (l + px(34)).max(l).clamp(0, client.right);
-        let bt = (t + px(3)).max(t).clamp(0, client.bottom);
-        let br = (l + px(66)).min(r).clamp(0, client.right);
-        let bb = (t + px(26)).min(b).clamp(0, client.bottom);
+        let ax = |d: i32| if d < 0 { r + px(d) } else { l + px(d) };
+        let ay = |d: i32| if d < 0 { b + px(d) } else { t + px(d) };
+        let bl = ax(dx0).max(l).clamp(0, client.right);
+        let bt = ay(dy0).max(t).clamp(0, client.bottom);
+        let br = ax(dx1).min(r).clamp(0, client.right);
+        let bb = ay(dy1).min(b).clamp(0, client.bottom);
         if br > bl + 4 && bb > bt + 4 {
             min_l = min_l.min(bl);
             min_t = min_t.min(bt);

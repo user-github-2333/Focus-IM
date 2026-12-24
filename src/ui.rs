@@ -725,6 +725,13 @@ impl From<&Client> for ItemView {
             match c.kind {
                 Kind::Qq => format!("Q{}", c.number),
                 Kind::WeChat => format!("{:02}", c.number),
+                Kind::DingTalk => format!("D{}", c.number),
+                // 飞书系按实际品牌区分编号前缀：润工作 R、Lark L、飞书 F。
+                Kind::Feishu => match c.label {
+                    "润工作" => format!("R{}", c.number),
+                    "Lark" => format!("L{}", c.number),
+                    _ => format!("F{}", c.number),
+                },
             }
         };
         let state = if c.embedded.is_some() {
@@ -744,7 +751,7 @@ impl From<&Client> for ItemView {
             account_avatar: c.account_avatar.clone(),
             pid: c.pid,
             name: c.name(),
-            status: format!("{} · {state}", c.kind.label()),
+            status: format!("{} · {state}", c.label),
             badge_text,
             embedded: c.embedded.is_some(),
             failed: c.failed,
@@ -1633,43 +1640,47 @@ impl Canvas {
     }
 
     pub(crate) unsafe fn draw_platform_badge(&self, x: f32, y: f32, size: f32, kind: Kind) {
-        if let Some(vec) = &self.vectors {
-            let mut prev = Default::default();
-            self.dc.GetTransform(&mut prev);
-            let mut xf = prev;
-            let s = size / 50.0;
-            xf.M11 = s;
-            xf.M12 = 0.0;
-            xf.M21 = 0.0;
-            xf.M22 = s;
-            xf.M31 = x;
-            xf.M32 = y;
-            self.dc.SetTransform(&xf);
-            match kind {
-                Kind::WeChat => {
-                    if let Some(grad) = &self.gradients {
-                        self.dc.FillGeometry(&vec.wx_green, &grad.wx_green, None);
-                        self.dc.FillGeometry(&vec.wx_white, &grad.wx_white, None);
-                    } else {
-                        self.brush.SetColor(&color(0x26DA6F));
-                        self.dc.FillGeometry(&vec.wx_green, &self.brush, None);
-                        self.brush.SetColor(&color(0xEAEAEA));
-                        self.dc.FillGeometry(&vec.wx_white, &self.brush, None);
+        // 仅有微信/QQ 预置矢量路径；飞书系与钉钉用圆角几何拼出品牌图标。
+        if matches!(kind, Kind::WeChat | Kind::Qq) {
+            if let Some(vec) = &self.vectors {
+                let mut prev = Default::default();
+                self.dc.GetTransform(&mut prev);
+                let mut xf = prev;
+                let s = size / 50.0;
+                xf.M11 = s;
+                xf.M12 = 0.0;
+                xf.M21 = 0.0;
+                xf.M22 = s;
+                xf.M31 = x;
+                xf.M32 = y;
+                self.dc.SetTransform(&xf);
+                match kind {
+                    Kind::WeChat => {
+                        if let Some(grad) = &self.gradients {
+                            self.dc.FillGeometry(&vec.wx_green, &grad.wx_green, None);
+                            self.dc.FillGeometry(&vec.wx_white, &grad.wx_white, None);
+                        } else {
+                            self.brush.SetColor(&color(0x26DA6F));
+                            self.dc.FillGeometry(&vec.wx_green, &self.brush, None);
+                            self.brush.SetColor(&color(0xEAEAEA));
+                            self.dc.FillGeometry(&vec.wx_white, &self.brush, None);
+                        }
+                        self.brush.SetColor(&color(0x919191));
+                        self.dc.FillGeometry(&vec.wx_eyes_gray, &self.brush, None);
+                        self.brush.SetColor(&color(0x168743));
+                        self.dc.FillGeometry(&vec.wx_eyes_green, &self.brush, None);
                     }
-                    self.brush.SetColor(&color(0x919191));
-                    self.dc.FillGeometry(&vec.wx_eyes_gray, &self.brush, None);
-                    self.brush.SetColor(&color(0x168743));
-                    self.dc.FillGeometry(&vec.wx_eyes_green, &self.brush, None);
-                }
-                Kind::Qq => {
-                    for (rgb, geom) in &vec.qq_layers {
-                        self.brush.SetColor(&color(*rgb));
-                        self.dc.FillGeometry(geom, &self.brush, None);
+                    Kind::Qq => {
+                        for (rgb, geom) in &vec.qq_layers {
+                            self.brush.SetColor(&color(*rgb));
+                            self.dc.FillGeometry(geom, &self.brush, None);
+                        }
                     }
+                    _ => {}
                 }
+                self.dc.SetTransform(&prev);
+                return;
             }
-            self.dc.SetTransform(&prev);
-            return;
         }
         match kind {
             Kind::WeChat => {
@@ -1684,6 +1695,22 @@ impl Canvas {
                 self.fill([x + 3.5 * s, y + 2.5 * s, 10.0 * s, 11.5 * s], 5.0 * s, 0x1F2329);
                 self.fill([x + 5.3 * s, y + 8.0 * s, 6.4 * s, 5.4 * s], 2.7 * s, 0xFFFFFF);
                 self.fill([x + 4.4 * s, y + 7.0 * s, 8.2 * s, 2.2 * s], 1.1 * s, 0xE53935);
+            }
+            Kind::Feishu => {
+                // 蓝色圆角底 + 白色飞鸟双翼，贴近润工作/飞书/Lark 的品牌色。
+                self.fill([x, y, size, size], size * 0.30, 0x3370FF);
+                let s = size / 17.0;
+                self.fill([x + 3.4 * s, y + 5.2 * s, 6.2 * s, 2.4 * s], 1.2 * s, 0xFFFFFF);
+                self.fill([x + 7.4 * s, y + 8.2 * s, 6.2 * s, 2.4 * s], 1.2 * s, 0xE6F0FF);
+                self.fill([x + 5.2 * s, y + 7.4 * s, 4.2 * s, 3.0 * s], 1.4 * s, 0xFFFFFF);
+            }
+            Kind::DingTalk => {
+                // 钉钉品牌蓝 + 白色下行飞翼。
+                self.fill([x, y, size, size], size * 0.30, 0x0089FF);
+                let s = size / 17.0;
+                self.fill([x + 3.6 * s, y + 3.8 * s, 9.8 * s, 3.2 * s], 1.5 * s, 0xFFFFFF);
+                self.fill([x + 5.4 * s, y + 6.4 * s, 8.0 * s, 3.2 * s], 1.5 * s, 0xE6F4FF);
+                self.fill([x + 7.2 * s, y + 9.0 * s, 6.2 * s, 3.0 * s], 1.4 * s, 0xFFFFFF);
             }
         }
     }
@@ -1828,7 +1855,7 @@ impl Canvas {
                 self.draw_app_emblem(cx, cy - 82.0, p);
                 self.text("添加第一个窗口", [side_dip + 24.0, cy - 40.0, (gw - 48.0).max(0.0), 30.0], F_HERO, p.ink);
                 self.text(
-                    "选择微信或 QQ，把已登录的窗口放到这里。",
+                    "选择微信、QQ、飞书/润工作或钉钉，把已登录的窗口放到这里。",
                     [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0],
                     F_SUB_C,
                     p.minor,
