@@ -188,6 +188,8 @@ enum PendingModal {
     ManageDialog,
     AddDialog,
     ShortcutsDialog,
+    ScenarioDialog,
+    ConfirmCloseClients,
     RenameAccount(u64),
     AccountMenu(u64, Option<RECT>),
 }
@@ -483,6 +485,17 @@ impl App {
                 release_url: release_url.clone(),
                 can_retry_download: retry_info.is_some(),
             },
+        }
+    }
+
+    unsafe fn scenario_snap(
+        &self,
+        status: Option<(String, bool)>,
+    ) -> dialogs::ScenarioSnap {
+        dialogs::ScenarioSnap {
+            dark: self.dark,
+            scenarios: self.settings.scenarios(),
+            status,
         }
     }
 
@@ -3076,7 +3089,7 @@ impl App {
         }
     }
 
-    unsafe fn release(&mut self) -> bool {
+    unsafe fn release_impl(&mut self, announce_failure: bool) -> bool {
         client::cancel_focus_unread();
         let mut ok = true;
         for c in &mut self.clients {
@@ -3086,12 +3099,57 @@ impl App {
                 c.detach(&mut self.taskbar_badge, false)
             };
         }
-        if !ok {
+        if !ok && announce_failure {
             self.refresh_list();
             self.show(None);
             self.show_toast("有窗口尚未恢复，已取消退出。请等应用响应后重试");
         }
         ok
+    }
+
+    unsafe fn release(&mut self) -> bool {
+        self.release_impl(true)
+    }
+
+    unsafe fn prepare_shutdown(&mut self) {
+        let host = self.host;
+        DeregisterShellHookWindow(host);
+        self.pulse.sync(host, false);
+        self.taskbar_badge.sync(host, 0);
+        self.tray_popup.hide();
+        if self.tray {
+            desktop::tray(host, NIM_DELETE, &[], self.pulse.icon(), false);
+        }
+    }
+
+    unsafe fn shutdown_host(&mut self) {
+        self.prepare_shutdown();
+        DestroyWindow(self.host);
+    }
+
+    // 独立的一键退出：先尽力解除嵌入恢复窗口，再结束所有微信/QQ/飞书系/钉钉客户端进程。
+    // 返回的 Some(..) 是仍有进程未能关闭时的提示文本，由调用方在释放 APP 借用后再弹窗，
+    // 避免 MessageBox 嵌套消息循环期间重入宿主窗口过程。宿主窗口由调用方在提示后销毁。
+    unsafe fn exit_close_clients(&mut self) -> Option<String> {
+        self.save_window_rect();
+        let _ = self.release_impl(false);
+        let report = desktop::close_all_clients();
+        self.prepare_shutdown();
+        if report.remaining.is_empty() {
+            return None;
+        }
+        let mut body = format!(
+            "已结束 {} 个客户端进程，仍有 {} 个进程未能关闭：\n",
+            report.terminated,
+            report.remaining.len()
+        );
+        for (i, (pid, name)) in report.remaining.iter().take(8).enumerate() {
+            if i > 0 {
+                body.push('\n');
+            }
+            body.push_str(&format!("{name}（PID {pid}）"));
+        }
+        Some(body)
     }
 
     unsafe fn theme(&mut self) {
@@ -3144,6 +3202,7 @@ impl App {
                 self.redraw_host();
             }
             ui::Hit::Add => self.queue_modal(PendingModal::AddDialog),
+            ui::Hit::Scenarios => self.queue_modal(PendingModal::ScenarioDialog),
             ui::Hit::Filter => {
                 self.only_unread = !self.only_unread;
                 self.redraw_host();
@@ -3255,17 +3314,12 @@ impl App {
             desktop::OPEN => self.open_from_tray(),
             desktop::RESTORE_NORMAL => self.show(None),
             desktop::OPEN_UNREAD => self.open_unread_explicit(),
+            desktop::SCENARIOS => self.queue_modal(PendingModal::ScenarioDialog),
+            desktop::EXIT_CLOSE_CLIENTS => self.queue_modal(PendingModal::ConfirmCloseClients),
             desktop::EXIT => {
                 self.save_window_rect();
                 if self.release() {
-                    DeregisterShellHookWindow(host);
-                    self.pulse.sync(host, false);
-                    self.taskbar_badge.sync(host, 0);
-                    self.tray_popup.hide();
-                    if self.tray {
-                        desktop::tray(host, NIM_DELETE, &[], self.pulse.icon(), false);
-                    }
-                    DestroyWindow(host);
+                    self.shutdown_host();
                 }
             }
             desktop::AUTOSTART => {
@@ -3295,6 +3349,7 @@ impl App {
             stops.push(ui::Hit::NoUnreadReset);
         }
         stops.push(ui::Hit::Add);
+        stops.push(ui::Hit::Scenarios);
         stops.push(ui::Hit::Filter);
         stops.push(ui::Hit::NextUnread);
         stops.push(ui::Hit::Settings);
@@ -3492,6 +3547,7 @@ impl App {
                             .and_then(|s| s.as_ref().map(|r| r.canvas.is_glass_host() as isize))
                             .unwrap_or(0)
                     }),
+                    11 => self.settings.scenarios().len() as isize,
                     _ => 0,
                 };
                 return Some(res);
@@ -3510,6 +3566,7 @@ impl App {
                     9 => ui::Hit::HeroPrimary,
                     10 => ui::Hit::HeroSecondary,
                     11 => ui::Hit::HeroLink,
+                    12 => ui::Hit::Scenarios,
                     _ => ui::Hit::None,
                 };
                 let l = self.current_layout();
@@ -4211,6 +4268,7 @@ unsafe fn run_pending_modal(host: HWND) {
         let unread_items = app.unread_items();
         let only_unread = app.only_unread;
         let settings_snap = app.settings_snap(None);
+        let scenario_snap = app.scenario_snap(None);
         if matches!(modal, PendingModal::AddDialog) {
             app.scan();
         }
@@ -4249,6 +4307,7 @@ unsafe fn run_pending_modal(host: HWND) {
             unread_items,
             only_unread,
             settings_snap,
+            scenario_snap,
             manage_init,
             rename_init,
             extra,
@@ -4261,6 +4320,7 @@ unsafe fn run_pending_modal(host: HWND) {
         unread_items,
         only_unread,
         settings_snap,
+        scenario_snap,
         manage_init,
         rename_init,
         extra,
@@ -4270,6 +4330,7 @@ unsafe fn run_pending_modal(host: HWND) {
     };
     let mut followup: Option<PendingModal> = None;
     let mut do_exit = false;
+    let mut do_exit_close_clients = false;
     match modal {
         PendingModal::TrayMenu => {
             desktop::menu(host, theme, dark, &unread_items, None);
@@ -4418,6 +4479,9 @@ unsafe fn run_pending_modal(host: HWND) {
                 Some(dialogs::SettingsAction::OpenShortcuts) => {
                     followup = Some(PendingModal::ShortcutsDialog);
                 }
+                Some(dialogs::SettingsAction::OpenScenarios) => {
+                    followup = Some(PendingModal::ScenarioDialog);
+                }
                 Some(dialogs::SettingsAction::RequestExit) => {
                     let cur_dark = APP.with(|c| {
                         c.try_borrow()
@@ -4436,7 +4500,130 @@ unsafe fn run_pending_modal(host: HWND) {
                         do_exit = true;
                     }
                 }
+                Some(dialogs::SettingsAction::RequestExitCloseClients) => {
+                    let cur_dark = APP.with(|c| {
+                        c.try_borrow()
+                            .ok()
+                            .and_then(|s| s.as_ref().map(|a| a.dark))
+                            .unwrap_or(dark)
+                    });
+                    if dialogs::show_confirm(
+                        host,
+                        cur_dark,
+                        "关闭所有客户端并退出？",
+                        "将结束微信、QQ、飞书系（含润工作）和钉钉进程，\n并退出 Focus Window。未发送的消息可能丢失。",
+                        "全部关闭并退出",
+                        true,
+                    ) {
+                        do_exit_close_clients = true;
+                    }
+                }
                 _ => {}
+            }
+        }
+        PendingModal::ScenarioDialog => {
+            dialogs::show_scenarios(
+                host,
+                scenario_snap,
+                |dlg| ACTIVE_DLG.set(dlg),
+                &mut |_dlg, act| {
+                    APP.with(|cell| {
+                        let Ok(mut state) = cell.try_borrow_mut() else {
+                            return dialogs::ScenarioSnap {
+                                dark,
+                                scenarios: vec![],
+                                status: Some(("场景暂不可用，请稍后重试".to_owned(), false)),
+                            };
+                        };
+                        let Some(app) = state.as_mut() else {
+                            return dialogs::ScenarioSnap {
+                                dark,
+                                scenarios: vec![],
+                                status: Some(("场景暂不可用，请稍后重试".to_owned(), false)),
+                            };
+                        };
+                        let status = match act {
+                            dialogs::ScenarioAction::Refresh => None,
+                            dialogs::ScenarioAction::Launch(idx) => {
+                                let sc = app.settings.scenarios().get(idx).cloned();
+                                match sc {
+                                    Some(sc) => {
+                                        let res = desktop::launch_scenario(host, &sc);
+                                        Some((res.summary, res.ok))
+                                    }
+                                    None => Some(("场景不存在，可能已被删除".to_owned(), false)),
+                                }
+                            }
+                            dialogs::ScenarioAction::Save(idx, draft) => {
+                                let mut sc = draft.normalized();
+                                let list = app.settings.scenarios_mut();
+                                if idx == usize::MAX {
+                                    if list.len() >= desktop::SCENARIO_MAX_SCENARIOS {
+                                        Some(("最多保存 6 个场景".to_owned(), false))
+                                    } else {
+                                        if sc.name.is_empty() {
+                                            let mut n = 1usize;
+                                            loop {
+                                                let candidate = format!("自定义场景 {n}");
+                                                if !list.iter().any(|s| s.name == candidate) {
+                                                    sc.name = candidate;
+                                                    break;
+                                                }
+                                                n += 1;
+                                            }
+                                        }
+                                        list.push(sc);
+                                        app.save();
+                                        Some(("场景已保存".to_owned(), true))
+                                    }
+                                } else if let Some(slot) = list.get_mut(idx) {
+                                    if sc.name.is_empty() {
+                                        sc.name = slot.name.clone();
+                                    }
+                                    *slot = sc;
+                                    app.save();
+                                    Some(("场景已保存".to_owned(), true))
+                                } else {
+                                    Some(("场景不存在，可能已被删除".to_owned(), false))
+                                }
+                            }
+                            dialogs::ScenarioAction::Delete(idx) => {
+                                let list = app.settings.scenarios_mut();
+                                if idx < list.len() {
+                                    if list.len() <= 1 {
+                                        Some(("至少保留一个场景".to_owned(), false))
+                                    } else {
+                                        list.remove(idx);
+                                        app.save();
+                                        Some(("场景已删除".to_owned(), true))
+                                    }
+                                } else {
+                                    Some(("场景不存在，可能已被删除".to_owned(), false))
+                                }
+                            }
+                        };
+                        app.scenario_snap(status)
+                    })
+                },
+            );
+            ACTIVE_DLG.set(null_mut());
+        }
+        PendingModal::ConfirmCloseClients => {
+            let cur_dark = APP.with(|c| {
+                c.try_borrow()
+                    .ok()
+                    .and_then(|s| s.as_ref().map(|a| a.dark))
+                    .unwrap_or(dark)
+            });
+            if dialogs::show_confirm(
+                host,
+                cur_dark,
+                "关闭所有客户端并退出？",
+                "将结束微信、QQ、飞书系（含润工作）和钉钉进程，\n并退出 Focus Window。未发送的消息可能丢失。",
+                "全部关闭并退出",
+                true,
+            ) {
+                do_exit_close_clients = true;
             }
         }
         PendingModal::ManageDialog => {
@@ -4759,12 +4946,15 @@ unsafe fn run_pending_modal(host: HWND) {
             }
         }
     }
+    let mut close_clients_report: Option<String> = None;
     APP.with(|cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
                 app.modal_open = false;
                 client::set_pane_modal_open(false);
-                if app.pending_apply.is_some() {
+                if do_exit_close_clients {
+                    close_clients_report = app.exit_close_clients();
+                } else if app.pending_apply.is_some() {
                     app.apply_staged_update();
                 } else if do_exit {
                     app.command(desktop::EXIT, 0);
@@ -4776,6 +4966,14 @@ unsafe fn run_pending_modal(host: HWND) {
             }
         }
     });
+    if do_exit_close_clients {
+        if let Some(body) = close_clients_report {
+            alert(host, &body);
+        }
+        if IsWindow(host) != 0 {
+            DestroyWindow(host);
+        }
+    }
 }
 
 unsafe fn handle_nchittest(w: HWND, m: u32, wp: usize, lp: isize) -> isize {

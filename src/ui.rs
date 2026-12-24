@@ -725,6 +725,7 @@ pub enum Hit {
     Account(usize),
     NoUnreadReset,
     Add,
+    Scenarios,
     Filter,
     NextUnread,
     Settings,
@@ -838,6 +839,7 @@ pub struct Layout {
     pub account_rows: Vec<[f32; 4]>,
     pub no_unread_btn: Option<[f32; 4]>,
     pub add_btn: [f32; 4],
+    pub scenarios_btn: [f32; 4],
     pub filter_btn: [f32; 4],
     pub next_btn: [f32; 4],
     pub divider_y: f32,
@@ -897,7 +899,7 @@ pub fn compute_layout(
     let bot_pad_end = if compact_h { 8.0 } else { 14.0 };
     let btn_h = 40.0;
     let div_h = 9.0;
-    let bot_total = bot_pad_top + btn_h * 3.0 + bot_gap * 3.0 + div_h + bot_pad_end;
+    let bot_total = bot_pad_top + btn_h * 4.0 + bot_gap * 4.0 + div_h + bot_pad_end;
     let bot_top = (rail[1] + rail[3] - bot_total).max(rail[1] + top_h + 56.0);
 
     let bot_btn = |y: f32| -> [f32; 4] {
@@ -907,7 +909,8 @@ pub fn compute_layout(
             [rail[0] + 8.0, y, rail_w - 16.0, btn_h]
         }
     };
-    let filter_y = bot_top + bot_pad_top;
+    let scenarios_y = bot_top + bot_pad_top;
+    let filter_y = scenarios_y + btn_h + bot_gap;
     let next_y = filter_y + btn_h + bot_gap;
     let divider_y = next_y + btn_h + bot_gap + 4.0;
     let settings_y = divider_y + 5.0 + bot_gap;
@@ -987,6 +990,7 @@ pub fn compute_layout(
         account_rows,
         no_unread_btn,
         add_btn,
+        scenarios_btn: bot_btn(scenarios_y),
         filter_btn: bot_btn(filter_y),
         next_btn: bot_btn(next_y),
         divider_y,
@@ -1027,6 +1031,9 @@ impl Layout {
         if contains(self.fold_btn, x, y) {
             return Hit::Fold;
         }
+        if contains(self.scenarios_btn, x, y) {
+            return Hit::Scenarios;
+        }
         if contains(self.filter_btn, x, y) {
             return Hit::Filter;
         }
@@ -1065,6 +1072,7 @@ impl Layout {
             Hit::Account(i) => self.account_rows.get(i).copied(),
             Hit::NoUnreadReset => self.no_unread_btn,
             Hit::Add => Some(self.add_btn),
+            Hit::Scenarios => Some(self.scenarios_btn),
             Hit::Filter => Some(self.filter_btn),
             Hit::NextUnread => Some(self.next_btn),
             Hit::Settings => Some(self.settings_btn),
@@ -2532,6 +2540,13 @@ impl Canvas {
         self.line(cx, cy + 0.8, cx + 7.5, cy - 5.2, stroke_w, rgb);
     }
 
+    unsafe fn draw_scenario_icon(&self, cx: f32, cy: f32, rgb: u32) {
+        // 闪电：表示一键按场景批量启动。
+        self.line(cx + 2.6, cy - 7.2, cx - 3.6, cy + 0.8, 1.7, rgb);
+        self.line(cx - 3.6, cy + 0.8, cx + 1.0, cy + 0.8, 1.7, rgb);
+        self.line(cx + 1.0, cy + 0.8, cx - 2.6, cy + 7.2, 1.7, rgb);
+    }
+
     unsafe fn draw_next_icon(&self, cx: f32, cy: f32, rgb: u32) {
         self.line(cx - 5.5, cy - 5.5, cx, cy - 0.5, 1.7, rgb);
         self.line(cx, cy - 0.5, cx + 5.5, cy - 5.5, 1.7, rgb);
@@ -3139,8 +3154,9 @@ impl Canvas {
 
         self.active_target().0.PopAxisAlignedClip();
 
-        // 底部固定操作区：只看未读、下一个未读、分隔线、设置
+        // 底部固定操作区：场景启动、只看未读、下一个未读、分隔线、设置
         for (hit, btn, active_on, label) in [
+            (Hit::Scenarios, l.scenarios_btn, false, "场景启动"),
             (Hit::Filter, l.filter_btn, v.only_unread, if v.only_unread { "显示全部" } else { "只看未读" }),
             (Hit::NextUnread, l.next_btn, false, "下一个未读"),
             (Hit::Settings, l.settings_btn, false, "设置"),
@@ -3161,6 +3177,7 @@ impl Canvas {
             let icx = if v.collapsed { btn[0] + btn[2] / 2.0 } else { btn[0] + 26.0 };
             let icy = btn[1] + btn[3] / 2.0;
             match hit {
+                Hit::Scenarios => self.draw_scenario_icon(icx, icy, icon_rgb),
                 Hit::Filter => self.draw_inbox_icon(icx, icy, icon_rgb, if active_on { 2.2 } else { 1.65 }),
                 Hit::NextUnread => self.draw_next_icon(icx, icy, icon_rgb),
                 Hit::Settings => self.draw_settings_icon(icx, icy, icon_rgb),
@@ -3200,6 +3217,7 @@ pub enum PopoverIcon {
     ThemeSystem,
     ThemeLight,
     ThemeDark,
+    Scenario,
     Exit,
 }
 
@@ -3290,6 +3308,11 @@ impl Canvas {
             PopoverIcon::ThemeDark => {
                 self.stroke([cx - 5.5, cy - 5.5, 11.0, 11.0], 5.5, 1.5, rgb);
                 self.line(cx - 1.0, cy - 5.0, cx + 3.5, cy + 3.5, 1.3, rgb);
+            }
+            PopoverIcon::Scenario => {
+                self.line(cx + 2.6, cy - 7.2, cx - 3.6, cy + 0.8, 1.7, rgb);
+                self.line(cx - 3.6, cy + 0.8, cx + 1.0, cy + 0.8, 1.7, rgb);
+                self.line(cx + 1.0, cy + 0.8, cx - 2.6, cy + 7.2, 1.7, rgb);
             }
             PopoverIcon::Exit => {
                 self.line(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0, 1.6, rgb);

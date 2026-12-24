@@ -22,6 +22,8 @@ pub const LIGHT: usize = 205;
 pub const DARK: usize = 206;
 pub const RESTORE_NORMAL: usize = 207;
 pub const OPEN_UNREAD: usize = 208;
+pub const SCENARIOS: usize = 209;
+pub const EXIT_CLOSE_CLIENTS: usize = 210;
 const MENU_UNREAD_BASE: usize = 1000;
 pub const MAX_UNREAD_MENU_ITEMS: usize = 8;
 
@@ -183,6 +185,108 @@ fn default_true() -> bool {
     true
 }
 
+pub const SCENARIO_MAX_SCENARIOS: usize = 6;
+pub const SCENARIO_MAX_COUNT: u32 = 5;
+
+// 场景配置：每个平台记录要启动的客户端数量。飞书系以润工作优先，且润工作为单实例，
+// 因此 feishu 数量在保存与启动时都会收敛到最多 1 个。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Scenario {
+    pub name: String,
+    pub wechat: u32,
+    pub qq: u32,
+    pub feishu: u32,
+    pub dingtalk: u32,
+}
+
+impl Scenario {
+    pub fn count(&self, kind: Kind) -> u32 {
+        match kind {
+            Kind::WeChat => self.wechat,
+            Kind::Qq => self.qq,
+            Kind::Feishu => self.feishu,
+            Kind::DingTalk => self.dingtalk,
+        }
+    }
+
+    pub fn set_count(&mut self, kind: Kind, count: u32) {
+        let count = match kind {
+            Kind::Feishu => count.min(1),
+            _ => count.min(SCENARIO_MAX_COUNT),
+        };
+        match kind {
+            Kind::WeChat => self.wechat = count,
+            Kind::Qq => self.qq = count,
+            Kind::Feishu => self.feishu = count,
+            Kind::DingTalk => self.dingtalk = count,
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        out.name = out.name.trim().to_owned();
+        out.set_count(Kind::WeChat, out.wechat);
+        out.set_count(Kind::Qq, out.qq);
+        out.set_count(Kind::Feishu, out.feishu);
+        out.set_count(Kind::DingTalk, out.dingtalk);
+        out
+    }
+
+    pub fn total(&self) -> u32 {
+        self.wechat + self.qq + self.feishu + self.dingtalk
+    }
+
+    // 场景卡片的单行摘要。飞书系统一以「润工作」展示（未安装时启动逻辑会回退到飞书/Lark）。
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        for (kind, label) in [
+            (Kind::WeChat, "微信"),
+            (Kind::Qq, "QQ"),
+            (Kind::Feishu, "润工作"),
+            (Kind::DingTalk, "钉钉"),
+        ] {
+            let count = self.count(kind);
+            if count > 0 {
+                parts.push(format!("{label} {count}"));
+            }
+        }
+        if parts.is_empty() {
+            "未选择要启动的客户端".to_owned()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+pub fn default_scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "办公日常".to_owned(),
+            wechat: 1,
+            qq: 1,
+            feishu: 1,
+            dingtalk: 0,
+        },
+        Scenario {
+            name: "多开协作".to_owned(),
+            wechat: 2,
+            qq: 2,
+            feishu: 1,
+            dingtalk: 0,
+        },
+        Scenario {
+            name: "全部平台".to_owned(),
+            wechat: 1,
+            qq: 1,
+            feishu: 1,
+            dingtalk: 1,
+        },
+    ]
+}
+
+// 旧版配置没有 scenarios 字段时返回 null，由 Settings 加载后补入默认场景；
+// 这样用户主动清空/删除到最后一个场景的状态不会在重启后被默认值覆盖。
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -196,6 +300,7 @@ pub struct Settings {
     pub auto_attach_authorized: Option<bool>,
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
+    pub scenarios: Option<Vec<Scenario>>,
 }
 
 impl Default for Settings {
@@ -210,6 +315,7 @@ impl Default for Settings {
             profiles: BTreeMap::new(),
             auto_attach_authorized: None,
             auto_check_update: true,
+            scenarios: Some(default_scenarios()),
         }
     }
 }
@@ -229,9 +335,30 @@ impl Settings {
     pub fn auto_attach_enabled(&self) -> bool {
         self.auto_attach_authorized != Some(false)
     }
+    pub fn scenarios(&self) -> Vec<Scenario> {
+        self.scenarios
+            .clone()
+            .unwrap_or_else(default_scenarios)
+            .into_iter()
+            .take(SCENARIO_MAX_SCENARIOS)
+            .map(|s| s.normalized())
+            .collect()
+    }
+    pub fn scenarios_mut(&mut self) -> &mut Vec<Scenario> {
+        if self.scenarios.is_none() {
+            self.scenarios = Some(default_scenarios());
+        }
+        self.scenarios.as_mut().unwrap()
+    }
     pub fn load() -> io::Result<Self> {
         match fs::read(file()?) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                let mut settings: Self = serde_json::from_slice(&bytes)?;
+                if settings.scenarios.is_none() {
+                    settings.scenarios = Some(default_scenarios());
+                }
+                Ok(settings)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err),
         }
@@ -453,7 +580,31 @@ unsafe fn lark_installed_path() -> Option<PathBuf> {
     {
         return None;
     }
-    let mut found = None;
+    // 润工作优先：同机同时装有润工作与飞书/Lark 时，始终优先选择润工作路径；
+    // 只有不存在可用润工作安装时才回退到飞书/Lark。
+    let priority = |path: &Path| -> u8 {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.starts_with("rwork") {
+            0
+        } else if name.starts_with("feishu") {
+            1
+        } else {
+            2
+        }
+    };
+    let mut best: Option<(u8, PathBuf)> = None;
+    let mut consider = |path: PathBuf| {
+        if path.is_absolute() && Kind::Feishu.matches_path(&path) && path.is_file() {
+            let p = priority(&path);
+            if best.as_ref().is_none_or(|(bp, _)| p < *bp) {
+                best = Some((p, path));
+            }
+        }
+    };
     let mut index = 0u32;
     loop {
         let mut name = [0u16; 128];
@@ -483,29 +634,29 @@ unsafe fn lark_installed_path() -> Option<PathBuf> {
         };
         let exe = string_value(HKEY_CURRENT_USER, key.as_ptr(), w!("ExeFileName"));
         let dir = PathBuf::from(dir.trim_matches('"'));
-        let candidates: Vec<PathBuf> = match exe {
-            Some(exe) if !exe.trim().is_empty() => vec![dir.join(exe.trim_matches('"'))],
-            _ => vec![
-                dir.join("app").join("Rwork3.0.exe"),
-                dir.join("Rwork3.0.exe"),
-                dir.join("Feishu.exe"),
-                dir.join("Lark.exe"),
-            ],
-        };
-        if let Some(path) = candidates
-            .into_iter()
-            .find(|p| p.is_absolute() && Kind::Feishu.matches_path(p) && p.is_file())
-        {
-            found = Some(path);
-            break;
+        if let Some(exe) = exe.filter(|e| !e.trim().is_empty()) {
+            consider(dir.join(exe.trim_matches('"')));
+        }
+        // 官方启动器位于安装根目录，Electron 主程序位于 app 子目录；优先尝试根目录启动器。
+        for rel in [
+            "Rwork3.0.exe",
+            "app\\Rwork3.0.exe",
+            "Rwork.exe",
+            "app\\Rwork.exe",
+            "Feishu.exe",
+            "app\\Feishu.exe",
+            "Lark.exe",
+            "app\\Lark.exe",
+        ] {
+            consider(dir.join(rel));
         }
     }
     RegCloseKey(root);
-    if found.is_some() {
-        return found;
+    if let Some((_, path)) = best {
+        return Some(path);
     }
-    // 兜底：读取飞书/Lark 协议注册的打开命令。
-    for proto in ["feishu", "lark"] {
+    // 兜底：读取润工作、飞书或 Lark 协议注册的打开命令；仍然润工作优先。
+    for proto in ["rwork", "feishu", "lark"] {
         let key = wide(&format!("Software\\Classes\\{proto}\\shell\\open\\command"));
         let default_value = wide("");
         let Some(cmd) = string_value(HKEY_CURRENT_USER, key.as_ptr(), default_value.as_ptr())
@@ -519,10 +670,16 @@ unsafe fn lark_installed_path() -> Option<PathBuf> {
         };
         let path = PathBuf::from(candidate);
         if path.is_absolute() && Kind::Feishu.matches_path(&path) && path.is_file() {
-            return Some(path);
+            let p = if proto == "rwork" { 0 } else { priority(&path).max(1) };
+            if best.as_ref().is_none_or(|(bp, _)| p < *bp) {
+                best = Some((p, path));
+            }
+            if p == 0 {
+                return best.map(|(_, path)| path);
+            }
         }
     }
-    None
+    best.map(|(_, path)| path)
 }
 
 // 从带引号或带参数的命令行里取出可执行文件路径。
@@ -675,6 +832,194 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<Option<&'static str>>
         .current_dir(path.parent().unwrap())
         .spawn()?;
     Ok(Some(label))
+}
+
+fn spawn_client_path(path: &Path) -> io::Result<()> {
+    std::process::Command::new(path)
+        .current_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+        .spawn()
+        .map(|_| ())
+}
+
+pub struct ScenarioLaunchResult {
+    pub summary: String,
+    pub ok: bool,
+}
+
+// 场景批量启动：始终使用已安装路径，缺失的平台跳过并在结果里说明，不弹出阻塞式文件选择框。
+// 微信/QQ/钉钉按场景数量多次启动；飞书系只尝试一次且优先润工作（单实例客户端）。
+pub unsafe fn launch_scenario(host: HWND, scenario: &Scenario) -> ScenarioLaunchResult {
+    let _ = host;
+    let requested_feishu = scenario.feishu;
+    let sc = scenario.normalized();
+    let name = if sc.name.is_empty() { "未命名场景" } else { &sc.name };
+    let mut started = Vec::new();
+    let mut notes = Vec::new();
+    let mut errors = Vec::new();
+
+    if requested_feishu > 1 {
+        notes.push("润工作/飞书系为单实例客户端，场景中最多启动 1 个".to_owned());
+    }
+
+    for kind in [Kind::WeChat, Kind::Qq, Kind::Feishu, Kind::DingTalk] {
+        let count = sc.count(kind);
+        if count == 0 {
+            continue;
+        }
+        let generic = kind.add_label();
+        let Some(path) = installed_path(kind) else {
+            let missing = match kind {
+                Kind::WeChat => "未找到微信安装路径，已跳过",
+                Kind::Qq => "未找到 QQ 安装路径，已跳过",
+                Kind::Feishu => "未找到润工作/飞书/Lark 安装路径，已跳过",
+                Kind::DingTalk => "未找到钉钉安装路径，已跳过",
+            };
+            notes.push(missing.to_owned());
+            continue;
+        };
+        if !path.is_absolute() || !kind.matches_path(&path) {
+            errors.push(format!("{generic}安装路径无效，已跳过"));
+            continue;
+        }
+        let label = kind.label_for_path(&path);
+        let mut launched = 0u32;
+        for i in 0..count {
+            if i > 0 {
+                // 给微信/QQ 的原生多开互斥留出一点错峰时间。
+                std::thread::sleep(Duration::from_millis(260));
+            }
+            match spawn_client_path(&path) {
+                Ok(()) => launched += 1,
+                Err(e) => {
+                    errors.push(format!("启动{label}失败：{e}"));
+                    break;
+                }
+            }
+        }
+        if launched > 0 {
+            started.push(if launched > 1 {
+                format!("{label}×{launched}")
+            } else {
+                label.to_owned()
+            });
+        }
+    }
+
+    let mut summary = if started.is_empty() {
+        if sc.total() == 0 {
+            format!("场景「{name}」未配置要启动的客户端")
+        } else {
+            format!("场景「{name}」未启动任何客户端")
+        }
+    } else {
+        format!("场景「{name}」已启动：{}", started.join("、"))
+    };
+    for note in &notes {
+        summary.push_str("；");
+        summary.push_str(note);
+    }
+    for err in &errors {
+        summary.push_str("；");
+        summary.push_str(err);
+    }
+    ScenarioLaunchResult {
+        summary,
+        ok: !started.is_empty() && errors.is_empty(),
+    }
+}
+
+pub fn is_client_process_name(name: &str) -> bool {
+    [
+        "Weixin.exe",
+        "WeChat.exe",
+        "QQ.exe",
+        "Rwork3.0.exe",
+        "Rwork.exe",
+        "Feishu.exe",
+        "Lark.exe",
+        "DingTalk.exe",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+#[derive(Default, Debug)]
+pub struct CloseClientsReport {
+    pub matched: usize,
+    pub terminated: usize,
+    pub remaining: Vec<(u32, String)>,
+}
+
+// 枚举并终止所有已安装客户端进程（含 Electron 多进程子进程与润工作启动器）。
+// 仅按精确进程名匹配并排除 FocusWindow 自身 PID，不会触碰其它程序。
+pub unsafe fn close_all_clients() -> CloseClientsReport {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    let mut report = CloseClientsReport::default();
+    let me = std::process::id();
+    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return report;
+    }
+    let mut targets: Vec<(u32, String)> = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut ok = Process32FirstW(snap, &mut entry) != 0;
+    while ok {
+        if entry.th32ProcessID != 0 && entry.th32ProcessID != me {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if is_client_process_name(&name) {
+                targets.push((entry.th32ProcessID, name));
+            }
+        }
+        ok = Process32NextW(snap, &mut entry) != 0;
+    }
+    CloseHandle(snap);
+    report.matched = targets.len();
+
+    for (pid, name) in targets {
+        let mut handle = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        }
+        if handle.is_null() {
+            // 进程在快照后已自行退出时 OpenProcess 返回 ERROR_INVALID_PARAMETER，不算失败。
+            if GetLastError() != ERROR_INVALID_PARAMETER {
+                report.remaining.push((pid, name));
+            }
+            continue;
+        }
+        if TerminateProcess(handle, 1) != 0 {
+            // 稍等进程真正退出，避免残留子进程/文件锁；最多等待 800ms。
+            let _ = WaitForSingleObject(handle, 800);
+            report.terminated += 1;
+        } else if WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 {
+            // 竞争窗口内已退出。
+            report.terminated += 1;
+        } else {
+            report.remaining.push((pid, name));
+        }
+        CloseHandle(handle);
+    }
+    report
 }
 
 pub unsafe fn tray_set_version_v4(host: HWND) -> bool {
@@ -870,7 +1215,23 @@ pub unsafe fn menu(
         toggle: Some(autostart()),
         danger: false,
     });
+    rows.push(ui::PopoverRow::Action {
+        id: SCENARIOS,
+        label: "场景启动…",
+        icon: ui::PopoverIcon::Scenario,
+        checked: false,
+        toggle: None,
+        danger: false,
+    });
     rows.push(ui::PopoverRow::Divider);
+    rows.push(ui::PopoverRow::Action {
+        id: EXIT_CLOSE_CLIENTS,
+        label: "关闭客户端并退出",
+        icon: ui::PopoverIcon::Exit,
+        checked: false,
+        toggle: None,
+        danger: true,
+    });
     rows.push(ui::PopoverRow::Action {
         id: EXIT,
         label: "退出并恢复所有窗口",
@@ -1352,5 +1713,100 @@ fn glass_host_enable_and_fallback_contracts() {
             println!("PASS: glass host gracefully fell back (non-DWM or pre-Win11-22H2)");
         }
         DestroyWindow(tmp);
+    }
+}
+
+#[test]
+fn scenario_normalization_and_defaults_contract() {
+    let mut sc = Scenario {
+        name: "  办公  ".to_owned(),
+        wechat: 99,
+        qq: 2,
+        feishu: 3,
+        dingtalk: 5,
+    };
+    let normalized = sc.normalized();
+    assert_eq!(normalized.name, "办公");
+    assert_eq!(normalized.wechat, SCENARIO_MAX_COUNT);
+    assert_eq!(normalized.qq, 2);
+    assert_eq!(normalized.feishu, 1);
+    assert_eq!(normalized.dingtalk, 5);
+    assert_eq!(normalized.total(), SCENARIO_MAX_COUNT + 2 + 1 + 5);
+    assert_eq!(normalized.summary(), "微信 5 · QQ 2 · 润工作 1 · 钉钉 5");
+
+    sc.set_count(Kind::Feishu, 4);
+    assert_eq!(sc.feishu, 1);
+    sc.set_count(Kind::Feishu, 0);
+    assert_eq!(sc.feishu, 0);
+    assert_eq!(
+        Scenario::default().summary(),
+        "未选择要启动的客户端"
+    );
+
+    let defaults = Settings::default().scenarios();
+    assert!(!defaults.is_empty());
+    for item in &defaults {
+        assert!(item.feishu <= 1);
+        assert!(item.total() > 0);
+    }
+}
+
+#[test]
+fn settings_scenarios_backward_compatible_and_round_trip() {
+    // 旧版 FocusWindow.json 没有 scenarios 字段：容器级 serde(default) 应补入默认场景。
+    let legacy = r#"{"theme":1,"collapsed":true,"window":null,"maximized":false,"order":[],"notes":{},"profiles":{}}"#;
+    let parsed: Settings = serde_json::from_str(legacy).expect("legacy settings");
+    assert_eq!(parsed.theme, 1);
+    assert!(parsed.collapsed);
+    assert!(!parsed.scenarios().is_empty());
+
+    // 用户主动清空场景列表时应保留为空，而不是重启后被默认值覆盖。
+    let mut cleared = Settings::default();
+    cleared.scenarios = Some(Vec::new());
+    let json = serde_json::to_string(&cleared).unwrap();
+    let round: Settings = serde_json::from_str(&json).unwrap();
+    assert!(round.scenarios().is_empty());
+
+    // 新增与编辑后的场景可完整往返，且保存时飞书系数量收敛到 1。
+    let mut edited = Settings::default();
+    edited.scenarios_mut().push(Scenario {
+        name: "多开".to_owned(),
+        wechat: 3,
+        qq: 2,
+        feishu: 5,
+        dingtalk: 1,
+    });
+    let json = serde_json::to_string(&edited).unwrap();
+    let round: Settings = serde_json::from_str(&json).unwrap();
+    let last = round.scenarios().pop().unwrap();
+    assert_eq!(last.name, "多开");
+    assert_eq!((last.wechat, last.qq, last.feishu, last.dingtalk), (3, 2, 1, 1));
+}
+
+#[test]
+fn client_process_whitelist_matches_only_supported_clients() {
+    for name in [
+        "Weixin.exe",
+        "WeChat.exe",
+        "QQ.exe",
+        "Rwork3.0.exe",
+        "Rwork.exe",
+        "Feishu.exe",
+        "Lark.exe",
+        "DingTalk.exe",
+        "qq.EXE",
+    ] {
+        assert!(is_client_process_name(name), "expected client process: {name}");
+    }
+    for name in [
+        "FocusWindow.exe",
+        "explorer.exe",
+        "Weixin.exe.bak",
+        "QQProtect.exe",
+        "DingTalkLauncher.exe",
+        "notepad.exe",
+        "",
+    ] {
+        assert!(!is_client_process_name(name), "unexpected client process: {name}");
     }
 }

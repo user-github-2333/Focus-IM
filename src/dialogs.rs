@@ -43,7 +43,9 @@ pub enum SettingsAction {
     OpenReleasePage,
     OpenManage,
     OpenShortcuts,
+    OpenScenarios,
     RequestExit,
+    RequestExitCloseClients,
 }
 
 pub enum ManageAction {
@@ -331,9 +333,10 @@ unsafe fn draw_switch(c: &Canvas, x: f32, y: f32, on: bool, p: ui::Palette) {
 }
 
 // hit codes:
-// 1=close, 2=done, 3=exit, 10=system, 11=light, 12=dark,
+// 1=close, 2=done, 3=exit, 4=exit after closing all clients,
+// 10=system, 11=light, 12=dark,
 // 20=toggle sidebar, 21=toggle autostart, 22=toggle auto_attach, 23=toggle auto_check_update,
-// 30=manage windows, 31=shortcuts,
+// 30=manage windows, 31=shortcuts, 32=scenarios,
 // 40=check update, 41=start/retry download, 42=cancel download, 43=open release page
 fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
     if (380.0..=412.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
@@ -402,10 +405,16 @@ fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
         if (156.0..=236.0).contains(&dx) {
             return 31;
         }
+        if (280.0..=396.0).contains(&dx) {
+            return 32;
+        }
     }
     if (564.0..=602.0).contains(&dy) {
         if (24.0..=110.0).contains(&dx) {
             return 3;
+        }
+        if (124.0..=304.0).contains(&dx) {
+            return 4;
         }
         if (324.0..=408.0).contains(&dx) {
             return 2;
@@ -610,7 +619,11 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         }
     }
 
-    for (hit, x, w_, label) in [(30, 24.0, 88.0, "窗口管理"), (31, 156.0, 80.0, "快捷键")] {
+    for (hit, x, w_, label) in [
+        (30, 24.0, 88.0, "窗口管理"),
+        (31, 156.0, 80.0, "快捷键"),
+        (32, 286.0, 96.0, "场景启动"),
+    ] {
         if st.hover == hit {
             st.canvas.fill([x - 8.0, 498.0, w_ + 16.0, 32.0], 14.0, p.hover);
         }
@@ -632,6 +645,15 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         st.canvas.fill([18.0, 564.0, 96.0, 38.0], 19.0, p.hover);
     }
     st.canvas.text("退出应用", [24.0, 564.0, 84.0, 38.0], F_MENU, p.danger);
+    if st.hover == 4 {
+        st.canvas.fill([120.0, 564.0, 188.0, 38.0], 19.0, p.hover);
+    }
+    st.canvas.text(
+        "关闭客户端并退出",
+        [124.0, 564.0, 180.0, 38.0],
+        F_MENU,
+        p.danger,
+    );
     st.canvas.fill(
         [324.0, 564.0, 84.0, 38.0],
         19.0,
@@ -714,6 +736,11 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                     st.done = true;
                     PostMessageW(w, WM_NULL, 0, 0);
                 }
+                4 => {
+                    st.next = Some(SettingsAction::RequestExitCloseClients);
+                    st.done = true;
+                    PostMessageW(w, WM_NULL, 0, 0);
+                }
                 10 => {
                     st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::SYSTEM));
                     apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
@@ -755,6 +782,11 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                 }
                 31 => {
                     st.next = Some(SettingsAction::OpenShortcuts);
+                    st.done = true;
+                    PostMessageW(w, WM_NULL, 0, 0);
+                }
+                32 => {
+                    st.next = Some(SettingsAction::OpenScenarios);
                     st.done = true;
                     PostMessageW(w, WM_NULL, 0, 0);
                 }
@@ -896,6 +928,499 @@ unsafe fn sync_dialog_size(w: HWND, width_dip: i32, height_dip: i32) {
         },
     );
     SetWindowPos(w, null_mut(), x, y, dw, dh, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// =========================================================================
+// 2b. 400 DIP 场景启动/编辑弹窗（场景保存在 FocusWindow.json）
+// =========================================================================
+pub struct ScenarioSnap {
+    pub dark: bool,
+    pub scenarios: Vec<desktop::Scenario>,
+    pub status: Option<(String, bool)>,
+}
+
+pub enum ScenarioAction {
+    Refresh,
+    Launch(usize),
+    Save(usize, desktop::Scenario),
+    Delete(usize),
+}
+
+const SCENARIO_W: f32 = 400.0;
+const SCENARIO_MAX: usize = desktop::SCENARIO_MAX_SCENARIOS;
+const SCENARIO_LIST_TOP: f32 = 64.0;
+const SCENARIO_ROW_H: f32 = 58.0;
+const SCENARIO_ROW_PITCH: f32 = 66.0;
+const SCENARIO_EDIT_TOP: f32 = 80.0;
+const SCENARIO_EDIT_PITCH: f32 = 64.0;
+const SCENARIO_EDIT_H: i32 = 416;
+const SCENARIO_NEW: usize = usize::MAX;
+
+struct ScenarioState<'a> {
+    snap: ScenarioSnap,
+    hover: i32,
+    editing: Option<usize>,
+    draft: desktop::Scenario,
+    done: bool,
+    canvas: Canvas,
+    on_action: &'a mut dyn FnMut(HWND, ScenarioAction) -> ScenarioSnap,
+}
+
+fn scenario_list_height(count: usize) -> i32 {
+    let n = count as f32;
+    let new_y = SCENARIO_LIST_TOP + n * SCENARIO_ROW_PITCH + 4.0;
+    // 新建按钮 40 + 间距 8 + 状态区 56（允许 2~3 行启动结果）+ 底部 14
+    (new_y + 40.0 + 8.0 + 56.0 + 14.0) as i32
+}
+
+fn scenario_kinds() -> [(Kind, &'static str, &'static str); 4] {
+    [
+        (Kind::WeChat, "微信", "原生多开，可同时启动多个窗口"),
+        (Kind::Qq, "QQ", "原生多开，可同时启动多个窗口"),
+        (Kind::Feishu, "润工作 / 飞书系", "润工作优先 · 单实例最多 1 个"),
+        (Kind::DingTalk, "钉钉", "按数量依次启动，实际支持取决于钉钉"),
+    ]
+}
+
+// hit codes:
+// 1=close, 2=new, 3=save, 4=cancel/back, 5=delete,
+// 100+i*2=edit, 100+i*2+1=launch, 200+i=minus, 300+i=plus
+fn scenario_hit(st: &ScenarioState<'_>, dx: f32, dy: f32) -> i32 {
+    if (SCENARIO_W - 48.0..=SCENARIO_W - 16.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
+        return 1;
+    }
+    if let Some(edit_idx) = st.editing {
+        for i in 0..4 {
+            let y = SCENARIO_EDIT_TOP + i as f32 * SCENARIO_EDIT_PITCH;
+            if (y + 14.0..=y + 44.0).contains(&dy) {
+                if (272.0..=302.0).contains(&dx) {
+                    return 200 + i as i32;
+                }
+                if (344.0..=374.0).contains(&dx) {
+                    return 300 + i as i32;
+                }
+            }
+        }
+        let fy = SCENARIO_EDIT_H as f32 - 56.0;
+        if (fy..=fy + 38.0).contains(&dy) {
+            if (190.0..=278.0).contains(&dx) {
+                return 4;
+            }
+            if (288.0..=376.0).contains(&dx) {
+                return 3;
+            }
+            if edit_idx != SCENARIO_NEW && (24.0..=144.0).contains(&dx) {
+                return 5;
+            }
+        }
+        return 0;
+    }
+    let n = st.snap.scenarios.len();
+    for i in 0..n {
+        let y = SCENARIO_LIST_TOP + i as f32 * SCENARIO_ROW_PITCH;
+        if (y..y + SCENARIO_ROW_H).contains(&dy) && (y + 14.0..=y + 44.0).contains(&dy) {
+            if (300.0..=374.0).contains(&dx) {
+                return 100 + i as i32 * 2 + 1;
+            }
+            if (236.0..=294.0).contains(&dx) {
+                return 100 + i as i32 * 2;
+            }
+        }
+    }
+    let new_y = SCENARIO_LIST_TOP + n as f32 * SCENARIO_ROW_PITCH + 4.0;
+    if n < SCENARIO_MAX && (new_y..=new_y + 40.0).contains(&dy) && (24.0..=376.0).contains(&dx) {
+        return 2;
+    }
+    0
+}
+
+unsafe fn paint_scenarios(w: HWND, dc: HDC, st: &mut ScenarioState<'_>) {
+    let r = rect(w);
+    let dpi = GetDpiForWindow(w).max(96);
+    if !st.canvas.begin(dc, r, dpi) {
+        return;
+    }
+    let s = 96.0 / dpi as f32;
+    let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
+    let p = palette(st.snap.dark);
+    st.canvas.clear(p.paper);
+    if !p.dark || p.high_contrast {
+        st.canvas
+            .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 18.0, 1.0, p.divider);
+    }
+    let close_x = cw - 48.0;
+    if st.hover == 1 {
+        st.canvas.fill([close_x, 18.0, 32.0, 32.0], 16.0, p.hover);
+    }
+    st.canvas.text("×", [close_x, 17.0, 32.0, 32.0], F_BTN, p.minor);
+
+    if let Some(edit_idx) = st.editing {
+        let title = if edit_idx == SCENARIO_NEW { "新建场景" } else { "编辑场景" };
+        st.canvas.text(title, [24.0, 20.0, 280.0, 28.0], F_HEAD, p.ink);
+        let sub = if edit_idx == SCENARIO_NEW && st.draft.name.is_empty() {
+            "保存后自动命名"
+        } else if st.draft.name.is_empty() {
+            "未命名场景"
+        } else {
+            st.draft.name.as_str()
+        };
+        st.canvas.text(sub, [24.0, 50.0, cw - 48.0, 20.0], F_SUB, p.minor);
+        for (i, (kind, label, desc)) in scenario_kinds().into_iter().enumerate() {
+            let y = SCENARIO_EDIT_TOP + i as f32 * SCENARIO_EDIT_PITCH;
+            let count = st.draft.count(kind);
+            let minus_h = 200 + i as i32;
+            let plus_h = 300 + i as i32;
+            let max = if kind == Kind::Feishu { 1 } else { desktop::SCENARIO_MAX_COUNT };
+            st.canvas.fill([24.0, y, cw - 48.0, 58.0], 14.0, p.muted);
+            st.canvas.text(label, [36.0, y + 7.0, 224.0, 22.0], F_MENU, p.ink);
+            st.canvas.text(desc, [36.0, y + 30.0, 224.0, 18.0], F_SUB, p.minor);
+            st.canvas.fill(
+                [272.0, y + 14.0, 30.0, 30.0],
+                15.0,
+                if st.hover == minus_h { p.hover } else { p.paper },
+            );
+            st.canvas.text("-", [272.0, y + 13.0, 30.0, 30.0], F_BTN, if count == 0 { p.divider } else { p.ink });
+            st.canvas.text(&count.to_string(), [302.0, y + 13.0, 42.0, 30.0], F_MENU, p.ink);
+            st.canvas.fill(
+                [344.0, y + 14.0, 30.0, 30.0],
+                15.0,
+                if st.hover == plus_h { p.hover } else { p.paper },
+            );
+            st.canvas.text("+", [344.0, y + 13.0, 30.0, 30.0], F_BTN, if count >= max { p.divider } else { p.ink });
+        }
+        let cy = SCENARIO_EDIT_H as f32 - 56.0;
+        if edit_idx != SCENARIO_NEW {
+            if st.hover == 5 {
+                st.canvas.fill([18.0, cy, 132.0, 38.0], 19.0, p.hover);
+            }
+            st.canvas.text("删除场景", [24.0, cy, 120.0, 38.0], F_MENU, p.danger);
+        }
+        st.canvas.fill(
+            [190.0, cy, 88.0, 38.0],
+            19.0,
+            if st.hover == 4 { p.hover } else { p.muted },
+        );
+        st.canvas.text("取消", [190.0, cy, 88.0, 38.0], F_BTN, p.ink);
+        st.canvas.fill(
+            [288.0, cy, 88.0, 38.0],
+            19.0,
+            if st.hover == 3 { p.indicator } else { p.accent },
+        );
+        st.canvas.text("保存", [288.0, cy, 88.0, 38.0], F_BTN, p.on_accent);
+    } else {
+        st.canvas.text("场景启动", [24.0, 20.0, 280.0, 28.0], F_HEAD, p.ink);
+        let n = st.snap.scenarios.len();
+        for (i, sc) in st.snap.scenarios.iter().enumerate() {
+            let y = SCENARIO_LIST_TOP + i as f32 * SCENARIO_ROW_PITCH;
+            let edit_h = 100 + i as i32 * 2;
+            let launch_h = edit_h + 1;
+            st.canvas.fill([24.0, y, cw - 48.0, SCENARIO_ROW_H], 14.0, p.muted);
+            if !p.dark || p.high_contrast {
+                st.canvas.stroke(
+                    [24.5, y + 0.5, cw - 49.0, SCENARIO_ROW_H - 1.0],
+                    13.5,
+                    1.0,
+                    p.divider,
+                );
+            }
+            st.canvas.text(&sc.name, [36.0, y + 7.0, 224.0, 22.0], F_MENU, p.ink);
+            st.canvas.text(&sc.summary(), [36.0, y + 30.0, 250.0, 18.0], F_SUB, p.minor);
+            if st.hover == edit_h {
+                st.canvas.fill([232.0, y + 14.0, 66.0, 30.0], 15.0, p.hover);
+            }
+            st.canvas.text("编辑", [236.0, y + 14.0, 58.0, 30.0], F_SUB_C, p.accent);
+            st.canvas.fill(
+                [300.0, y + 14.0, 74.0, 30.0],
+                15.0,
+                if st.hover == launch_h { p.indicator } else { p.accent },
+            );
+            st.canvas.text("启动", [300.0, y + 14.0, 74.0, 30.0], F_SUB_C, p.on_accent);
+        }
+        let new_y = SCENARIO_LIST_TOP + n as f32 * SCENARIO_ROW_PITCH + 4.0;
+        if n < SCENARIO_MAX {
+            st.canvas.fill(
+                [24.0, new_y, cw - 48.0, 40.0],
+                20.0,
+                if st.hover == 2 { p.hover } else { p.muted },
+            );
+            st.canvas.text("+ 新建场景", [24.0, new_y, cw - 48.0, 40.0], F_MENU, p.accent);
+        } else {
+            st.canvas.fill([24.0, new_y, cw - 48.0, 40.0], 20.0, p.muted);
+            st.canvas.text("已达 6 个场景上限", [24.0, new_y, cw - 48.0, 40.0], F_SUB, p.minor);
+        }
+        let status_y = new_y + 40.0 + 8.0;
+        if let Some((msg, ok)) = &st.snap.status {
+            st.canvas.text(
+                msg,
+                [24.0, status_y, cw - 48.0, 56.0],
+                F_SUB,
+                if *ok { p.accent } else { p.danger },
+            );
+        } else {
+            st.canvas.text(
+                "场景保存于 FocusWindow.json；点击「启动」按配置批量打开客户端。",
+                [24.0, status_y, cw - 48.0, 56.0],
+                F_SUB,
+                p.minor,
+            );
+        }
+    }
+    st.canvas.finish(w);
+}
+
+unsafe extern "system" fn scenario_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut ScenarioState<'static>;
+    if ptr.is_null() {
+        return DefWindowProcW(w, m, wp, lp);
+    }
+    let st = &mut *ptr;
+    match m {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(w, &mut ps);
+            paint_scenarios(w, dc, st);
+            EndPaint(w, &ps);
+            return 0;
+        }
+        WM_PRINTCLIENT => {
+            paint_scenarios(w, wp as HDC, st);
+            return 0;
+        }
+        ui::DIALOG_REFRESH => {
+            st.snap = (st.on_action)(w, ScenarioAction::Refresh);
+            apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+            let h = if st.editing.is_some() {
+                SCENARIO_EDIT_H
+            } else {
+                scenario_list_height(st.snap.scenarios.len())
+            };
+            sync_dialog_size(w, SCENARIO_W as i32, h);
+            InvalidateRect(w, null(), 0);
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let hit = scenario_hit(
+                st,
+                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
+                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
+            );
+            if st.hover != hit {
+                st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let hit = scenario_hit(
+                st,
+                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
+                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
+            );
+            match hit {
+                1 => {
+                    st.done = true;
+                    PostMessageW(w, WM_NULL, 0, 0);
+                }
+                2 => {
+                    if st.snap.scenarios.len() < SCENARIO_MAX {
+                        st.editing = Some(SCENARIO_NEW);
+                        st.draft = desktop::Scenario {
+                            name: String::new(),
+                            wechat: 1,
+                            qq: 1,
+                            feishu: 0,
+                            dingtalk: 0,
+                        };
+                        st.hover = 0;
+                        sync_dialog_size(w, SCENARIO_W as i32, SCENARIO_EDIT_H);
+                        InvalidateRect(w, null(), 0);
+                    }
+                }
+                h @ 200..=203 => {
+                    let kind = scenario_kinds()[(h - 200) as usize].0;
+                    let cur = st.draft.count(kind);
+                    st.draft.set_count(kind, cur.saturating_sub(1));
+                    InvalidateRect(w, null(), 0);
+                }
+                h @ 300..=303 => {
+                    let kind = scenario_kinds()[(h - 300) as usize].0;
+                    let cur = st.draft.count(kind);
+                    let max = if kind == Kind::Feishu { 1 } else { desktop::SCENARIO_MAX_COUNT };
+                    if cur < max {
+                        st.draft.set_count(kind, cur + 1);
+                    }
+                    InvalidateRect(w, null(), 0);
+                }
+                3 => {
+                    if let Some(idx) = st.editing {
+                        let draft = st.draft.clone();
+                        st.snap = (st.on_action)(w, ScenarioAction::Save(idx, draft));
+                        st.editing = None;
+                        st.hover = 0;
+                        sync_dialog_size(
+                            w,
+                            SCENARIO_W as i32,
+                            scenario_list_height(st.snap.scenarios.len()),
+                        );
+                        InvalidateRect(w, null(), 0);
+                    }
+                }
+                4 => {
+                    st.editing = None;
+                    st.hover = 0;
+                    st.snap = (st.on_action)(w, ScenarioAction::Refresh);
+                    sync_dialog_size(
+                        w,
+                        SCENARIO_W as i32,
+                        scenario_list_height(st.snap.scenarios.len()),
+                    );
+                    InvalidateRect(w, null(), 0);
+                }
+                5 => {
+                    if let Some(idx) = st.editing {
+                        if idx != SCENARIO_NEW {
+                            st.snap = (st.on_action)(w, ScenarioAction::Delete(idx));
+                            st.editing = None;
+                            st.hover = 0;
+                            sync_dialog_size(
+                                w,
+                                SCENARIO_W as i32,
+                                scenario_list_height(st.snap.scenarios.len()),
+                            );
+                            InvalidateRect(w, null(), 0);
+                        }
+                    }
+                }
+                h if h >= 100 => {
+                    let idx = ((h - 100) / 2) as usize;
+                    let is_launch = (h - 100) % 2 == 1;
+                    if is_launch {
+                        st.snap = (st.on_action)(w, ScenarioAction::Launch(idx));
+                        InvalidateRect(w, null(), 0);
+                    } else if let Some(sc) = st.snap.scenarios.get(idx).cloned() {
+                        st.draft = sc;
+                        st.editing = Some(idx);
+                        st.hover = 0;
+                        sync_dialog_size(w, SCENARIO_W as i32, SCENARIO_EDIT_H);
+                        InvalidateRect(w, null(), 0);
+                    }
+                }
+                _ => {}
+            }
+            return 0;
+        }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            if st.editing.is_some() {
+                st.editing = None;
+                st.hover = 0;
+                sync_dialog_size(
+                    w,
+                    SCENARIO_W as i32,
+                    scenario_list_height(st.snap.scenarios.len()),
+                );
+                InvalidateRect(w, null(), 0);
+            } else {
+                st.done = true;
+                PostMessageW(w, WM_NULL, 0, 0);
+            }
+            return 0;
+        }
+        WM_CLOSE => {
+            st.done = true;
+            PostMessageW(w, WM_NULL, 0, 0);
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(w, m, wp, lp)
+}
+
+pub unsafe fn show_scenarios(
+    host: HWND,
+    init: ScenarioSnap,
+    on_open: impl FnOnce(HWND),
+    on_action: &mut dyn FnMut(HWND, ScenarioAction) -> ScenarioSnap,
+) {
+    let Ok(canvas) = Canvas::new() else { return };
+    let module = GetModuleHandleW(null());
+    let cls = w!("FocusWindow.Scenarios");
+    let wc = WNDCLASSW {
+        hInstance: module,
+        lpfnWndProc: Some(scenario_proc),
+        lpszClassName: cls,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    let dpi = GetDpiForWindow(host).max(96) as i32;
+    let count = init.scenarios.len();
+    let dark = init.dark;
+    let (dw, dh) = (
+        scale(SCENARIO_W as i32, dpi),
+        scale(scenario_list_height(count), dpi),
+    );
+    let mut hr = RECT::default();
+    GetWindowRect(host, &mut hr);
+    let (x, y) = clamp_to_monitor(
+        (hr.left + hr.right - dw) / 2,
+        (hr.top + hr.bottom - dh) / 2,
+        dw,
+        dh,
+        POINT {
+            x: (hr.left + hr.right) / 2,
+            y: (hr.top + hr.bottom) / 2,
+        },
+    );
+    let mut state = ScenarioState {
+        snap: init,
+        hover: 0,
+        editing: None,
+        draft: desktop::Scenario::default(),
+        done: false,
+        canvas,
+        on_action,
+    };
+    let dlg = CreateWindowExW(
+        0,
+        cls,
+        w!("场景启动"),
+        WS_POPUP | WS_CLIPCHILDREN,
+        x,
+        y,
+        dw,
+        dh,
+        host,
+        null_mut(),
+        module,
+        null(),
+    );
+    if dlg.is_null() {
+        return;
+    }
+    on_open(dlg);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut ScenarioState<'_>) as isize);
+    apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(host, dlg, dark);
+    EnableWindow(host, 0);
+    scrim.show();
+    ShowWindow(dlg, SW_SHOW);
+    SetForegroundWindow(dlg);
+    SetFocus(dlg);
+    let mut msg = MSG::default();
+    while !state.done && IsWindow(dlg) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(host, 1);
+    if IsWindow(dlg) != 0 {
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+        DestroyWindow(dlg);
+    }
+    drop(scrim);
+    SetForegroundWindow(host);
 }
 
 // =========================================================================
@@ -2060,6 +2585,25 @@ mod tests {
         assert_eq!(add_hit_raw(2, 1, 330.0, add_footer_y(1) + 18.0), 5);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_tray_hint_y(1) + 9.0), 0);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(0) + 10.0), 0);
+    }
+
+    #[test]
+    fn settings_entry_and_exit_hit_regions_stay_distinct() {
+        let idle = updater::UpdateView::Idle;
+        // 原「退出应用」位置与「完成」位置保持不变，避免破坏既有用户习惯与测试坐标。
+        assert_eq!(settings_hit(&idle, 64.0, 583.0), 3);
+        assert_eq!(settings_hit(&idle, 360.0, 583.0), 2);
+        assert_eq!(settings_hit(&idle, 32.0, 514.0), 30);
+        assert_eq!(settings_hit(&idle, 180.0, 514.0), 31);
+        assert_eq!(settings_hit(&idle, 310.0, 514.0), 32);
+        // 独立的一键「关闭客户端并退出」入口不与其它按钮重叠。
+        assert_eq!(settings_hit(&idle, 200.0, 583.0), 4);
+        assert_eq!(settings_hit(&idle, 116.0, 583.0), 0);
+        assert_eq!(settings_hit(&idle, 312.0, 583.0), 0);
+        // 场景列表高度随条数变化，且默认 3 条场景在屏幕内。
+        assert_eq!(scenario_list_height(3), 384);
+        assert_eq!(scenario_list_height(0), 186);
+        assert!(scenario_list_height(SCENARIO_MAX) <= 600);
     }
 
     #[test]
