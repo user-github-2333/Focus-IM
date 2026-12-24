@@ -364,7 +364,11 @@ impl App {
         let (tray, tray_v4) = desktop::tray_add(host, &[], pulse.icon());
         let hidden_startup =
             startup_args.startup && tray && startup_args.updated_from.is_none();
-        let startup_auto_attach = hidden_startup && settings.auto_attach_enabled();
+        // 以管理员身份重启是用户明确的接入动作：按设置自动接入现有客户端，
+        // 同时通过 --reattach 精确恢复重启前已嵌入的窗口。
+        let elevated_restart = startup_args.elevated_from.is_some();
+        let startup_auto_attach =
+            (hidden_startup || elevated_restart) && settings.auto_attach_enabled();
         Self {
             host,
             clients: vec![],
@@ -512,6 +516,8 @@ impl App {
             current_version: updater::CURRENT_VERSION.to_owned(),
             update: self.update_view(),
             status,
+            needs_elevation: !client::is_elevated()
+                && self.clients.iter().any(|c| c.needs_elevation),
         }
     }
 
@@ -2028,7 +2034,7 @@ impl App {
     unsafe fn probe_accounts(&mut self) {
         let now = Instant::now();
         for c in &mut self.clients {
-            let need_account = c.account.is_none() && c.account_probes < 8;
+            let need_account = c.account.is_none() && c.account_probes < client::ACCOUNT_AUTO_PROBES;
             // 后台账号也要补采，但不能从重叠的桌面位置取图。
             let need_avatar = prepare_avatar_probe(c, now)
                 && IsIconic(c.hwnd) == 0
@@ -2039,6 +2045,7 @@ impl App {
             }
             // 下次允许重试的时间也标识本次请求。失败或没有回包时，保留重试。
             let avatar_at = need_avatar.then(|| now + Duration::from_secs(2));
+            let next_attempt = c.account_attempt.wrapping_add(1);
             if self.account_tx.try_send(client::UiaRequest::ProbeAccount {
                 id: c.id,
                 avatar_at,
@@ -2046,9 +2053,12 @@ impl App {
                 hwnd: c.hwnd as usize,
                 pid: c.pid,
                 kind: c.kind,
+                want_account: need_account,
+                account_attempt: need_account.then_some(next_attempt),
             }).is_ok() {
                 if need_account {
                     c.account_probes += 1;
+                    c.account_attempt = next_attempt;
                 }
                 if need_avatar {
                     record_avatar_probe_sent(c, avatar_at);
@@ -2057,11 +2067,37 @@ impl App {
         }
     }
 
+    // 手动重新识别账号：重置自动探测计数并让在途的旧结果失效。
+    unsafe fn retry_accounts(&mut self, ids: &[u64]) -> usize {
+        let mut requested = 0usize;
+        for c in &mut self.clients {
+            if c.account.is_some() || (!ids.is_empty() && !ids.contains(&c.id)) {
+                continue;
+            }
+            c.account_probes = 0;
+            c.account_attempt = c.account_attempt.wrapping_add(1);
+            c.account_failure = None;
+            c.account_failure_at = None;
+            requested += 1;
+        }
+        if requested > 0 {
+            self.probe_accounts();
+            self.refresh_list();
+            self.redraw_host();
+            let dlg = ACTIVE_DLG.get();
+            if !dlg.is_null() && IsWindow(dlg) != 0 {
+                PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
+            }
+        }
+        requested
+    }
+
     unsafe fn apply_accounts(&mut self) {
         let before = self.current().map(|c| c.hwnd);
         let mut ui_changed = false;
         let mut sort_needed = false;
         let mut save_needed = false;
+        let mut dialog_changed = false;
         let now = Instant::now();
         while let Ok(res) = self.account_rx.try_recv() {
             // id 跨接入保持不变，销毁后即使 HWND 和 PID 被复用也不会串号。
@@ -2079,12 +2115,27 @@ impl App {
                 c.avatar_rechecks_left = 0;
                 c.avatar_probe_at = None;
             }
-            if let Some(avatar) = res.avatar {
-                ui_changed |= apply_avatar_update(c, avatar, now);
+            match res.avatar {
+                Some(avatar) => {
+                    ui_changed |= apply_avatar_update(c, avatar, now);
+                }
+                None if res.avatar_at.is_some() && c.account_avatar.is_none() => {
+                    // 头像采集失败：保持延迟重试，避免每个扫描周期立刻重发。
+                    if c.avatar_probe_at == res.avatar_at {
+                        c.avatar_probe_at = Some(now + Duration::from_secs(2));
+                    }
+                }
+                None => {}
             }
             if let Some(account) = res.account {
                 if self.clients[i].account.as_deref() != Some(account.as_str()) {
                     self.clients[i].account = Some(account);
+                    self.clients[i].account_aliases = res.account_aliases.clone();
+                    self.clients[i].account_failure = None;
+                    self.clients[i].account_failure_at = None;
+                    if self.settings.migrate_account_aliases(&self.clients[i]) {
+                        save_needed = true;
+                    }
                     if let Some(prof) = self.settings.profile_for(&self.clients[i]) {
                         self.clients[i].tone = prof.tone;
                         self.clients[i].badge_mode = prof.resolved_mode();
@@ -2105,6 +2156,15 @@ impl App {
                         sort_needed = true;
                         ui_changed = true;
                     }
+                    dialog_changed = true;
+                }
+            } else if let Some(reason) = res.failure {
+                if self.clients[i].account.is_none() {
+                    let changed = self.clients[i].account_failure != Some(reason);
+                    self.clients[i].account_failure = Some(reason);
+                    self.clients[i].account_failure_at = Some(now);
+                    ui_changed = true;
+                    dialog_changed |= changed;
                 }
             }
         }
@@ -2125,6 +2185,12 @@ impl App {
                 self.redraw_host();
             }
         }
+        if dialog_changed {
+            let dlg = ACTIVE_DLG.get();
+            if !dlg.is_null() && IsWindow(dlg) != 0 {
+                PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
+            }
+        }
         if save_needed {
             self.settings.remember(&self.clients);
             self.save();
@@ -2142,6 +2208,12 @@ impl App {
                 pid: c.pid,
                 embedded: c.embedded.is_some(),
                 failed: c.failed,
+                needs_elevation: c.needs_elevation,
+                account_failure: (c.account.is_none()
+                    && c.account_probes >= client::ACCOUNT_AUTO_PROBES)
+                    .then(|| c.account_failure.unwrap_or(client::ACCOUNT_FAIL_EXHAUSTED)),
+                account_retryable: c.account.is_none()
+                    && c.account_probes >= client::ACCOUNT_AUTO_PROBES,
             })
             .collect()
     }
@@ -3133,6 +3205,55 @@ impl App {
         DestroyWindow(self.host);
     }
 
+    // 以管理员身份重启：通过 UAC 提权启动新进程（--elevated-from 旧 PID），
+    // 成功后再释放已嵌入窗口并退出本进程，避免单实例检查把新进程挡回。
+    unsafe fn restart_elevated(&mut self) {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        if client::is_elevated() {
+            self.show_toast("Focus Window 已以管理员身份运行");
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            self.show_toast("无法定位 Focus Window 程序文件");
+            return;
+        };
+        let exe_str = exe.to_string_lossy().into_owned();
+        let reattach: Vec<updater::ReattachTarget> = self
+            .clients
+            .iter()
+            .filter(|c| c.embedded.is_some() && c.valid())
+            .map(|c| updater::ReattachTarget {
+                hwnd: c.hwnd as usize,
+                pid: c.pid,
+                start_time: c.start_time,
+            })
+            .collect();
+        let mut params = format!("--elevated-from {}", std::process::id());
+        if !reattach.is_empty() {
+            params.push_str(" --reattach ");
+            params.push_str(&updater::format_reattach_arg(&reattach));
+        }
+        let verb = wide("runas");
+        let file = wide(&exe_str);
+        let args = wide(&params);
+        let dir = exe.parent().map(|p| wide(&p.to_string_lossy()));
+        let result = ShellExecuteW(
+            self.host,
+            verb.as_ptr(),
+            file.as_ptr(),
+            args.as_ptr(),
+            dir.as_ref().map_or(null(), |d| d.as_ptr()),
+            SW_SHOWNORMAL,
+        );
+        if result as isize <= 32 {
+            self.show_toast("未获得管理员授权，Focus Window 保持原权限运行");
+            return;
+        }
+        self.save_window_rect();
+        let _ = self.release_impl(false);
+        self.shutdown_host();
+    }
+
     // 独立的一键退出：先尽力解除嵌入恢复窗口，再结束所有微信/QQ/飞书系/钉钉客户端进程。
     // 返回的 Some(..) 是仍有进程未能关闭时的提示文本，由调用方在释放 APP 借用后再弹窗，
     // 避免 MessageBox 嵌套消息循环期间重入宿主窗口过程。宿主窗口由调用方在提示后销毁。
@@ -3232,8 +3353,10 @@ impl App {
                 PostMessageW(self.host, WM_CLOSE, 0, 0);
             }
             ui::Hit::HeroPrimary => {
-                if self.current().is_some() {
-                    if let Some(id) = self.active_id {
+                if let Some(c) = self.current() {
+                    if c.failed.is_some() && c.needs_elevation && !client::is_elevated() {
+                        self.restart_elevated();
+                    } else if let Some(id) = self.active_id {
                         self.dock_by_id(id);
                     }
                 } else {
@@ -3248,8 +3371,18 @@ impl App {
                 }
             }
             ui::Hit::HeroLink => {
+                let retry_account = self.current().is_some_and(|c| {
+                    c.account.is_none() && c.account_probes >= client::ACCOUNT_AUTO_PROBES
+                });
                 if let Some(id) = self.active_id {
-                    self.locate_by_id(id);
+                    if retry_account {
+                        let count = self.retry_accounts(&[id]);
+                        if count > 0 {
+                            self.show_toast("正在重新识别账号…");
+                        }
+                    } else {
+                        self.locate_by_id(id);
+                    }
                 }
             }
             ui::Hit::None | ui::Hit::Caption => {}
@@ -4302,7 +4435,20 @@ unsafe fn run_pending_modal(host: HWND) {
                 } else {
                     "独立窗口"
                 };
-                format!("{}\n{} · {st}\n{}", c.name(), c.label, c.embedded.is_some() as u8)
+                let account_failure = if c.account.is_none()
+                    && c.account_probes >= client::ACCOUNT_AUTO_PROBES
+                {
+                    c.account_failure.unwrap_or(client::ACCOUNT_FAIL_EXHAUSTED)
+                } else {
+                    ""
+                };
+                format!(
+                    "{}\n{} · {st}\n{}\n{}",
+                    c.name(),
+                    c.label,
+                    c.embedded.is_some() as u8,
+                    account_failure
+                )
             }),
             _ => None,
         };
@@ -4337,6 +4483,7 @@ unsafe fn run_pending_modal(host: HWND) {
     let mut followup: Option<PendingModal> = None;
     let mut do_exit = false;
     let mut do_exit_close_clients = false;
+    let mut do_restart_elevated = false;
     match modal {
         PendingModal::TrayMenu => {
             desktop::menu(host, theme, dark, &unread_items, None);
@@ -4473,6 +4620,7 @@ unsafe fn run_pending_modal(host: HWND) {
                             current_version: updater::CURRENT_VERSION.to_owned(),
                             update: updater::UpdateView::Idle,
                             status: status_msg,
+                            needs_elevation: false,
                         }
                     })
                 },
@@ -4487,6 +4635,9 @@ unsafe fn run_pending_modal(host: HWND) {
                 }
                 Some(dialogs::SettingsAction::OpenScenarios) => {
                     followup = Some(PendingModal::ScenarioDialog);
+                }
+                Some(dialogs::SettingsAction::ElevateRestart) => {
+                    do_restart_elevated = true;
                 }
                 Some(dialogs::SettingsAction::RequestExit) => {
                     let cur_dark = APP.with(|c| {
@@ -4662,7 +4813,11 @@ unsafe fn run_pending_modal(host: HWND) {
                                 } else if app.dock_by_id(cid) {
                                     app.manage_summary()
                                 } else {
-                                    "接入失败，请确认窗口响应后重试".to_owned()
+                                    app.index_of(cid)
+                                        .and_then(|i| app.clients.get(i))
+                                        .and_then(|c| c.failed)
+                                        .unwrap_or("接入失败，请确认窗口响应后重试")
+                                        .to_owned()
                                 }
                             }
                             dialogs::ManageAction::Detach(cid) => {
@@ -4688,6 +4843,14 @@ unsafe fn run_pending_modal(host: HWND) {
                                     format!("已接入 {ok} 个，{fail} 个需要重试")
                                 } else {
                                     format!("已接入 {ok} 个窗口")
+                                }
+                            }
+                            dialogs::ManageAction::RetryAccount(ids) => {
+                                let count = app.retry_accounts(&ids);
+                                if count > 0 {
+                                    format!("正在重新识别 {count} 个账号…")
+                                } else {
+                                    "没有需要重新识别的账号".to_owned()
                                 }
                             }
                             _ => app.manage_summary(),
@@ -4865,8 +5028,23 @@ unsafe fn run_pending_modal(host: HWND) {
                 let title = lines.next().unwrap_or("").to_owned();
                 let subtitle = lines.next().unwrap_or("").to_owned();
                 let attached = lines.next() == Some("1");
+                let account_failure = lines.next().unwrap_or("");
                 let mut rows = vec![
                     ui::PopoverRow::Identity { title, subtitle },
+                ];
+                if !account_failure.is_empty() {
+                    // 菜单宽度固定 188 DIP，说明行只放诊断原因本身，避免长前缀被截断。
+                    rows.push(ui::PopoverRow::Note(account_failure.to_owned()));
+                    rows.push(ui::PopoverRow::Action {
+                        id: 7,
+                        label: "重新识别账号",
+                        icon: ui::PopoverIcon::Restore,
+                        checked: false,
+                        toggle: None,
+                        danger: false,
+                    });
+                }
+                rows.extend([
                     ui::PopoverRow::Action {
                         id: 1,
                         label: "切换到此账号",
@@ -4883,7 +5061,7 @@ unsafe fn run_pending_modal(host: HWND) {
                         toggle: None,
                         danger: false,
                     },
-                ];
+                ]);
                 if !only_unread {
                     rows.push(ui::PopoverRow::Action {
                         id: 3,
@@ -4942,6 +5120,11 @@ unsafe fn run_pending_modal(host: HWND) {
                                     6 => {
                                         app.dock_by_id(cid);
                                     }
+                                    7 => {
+                                        if app.retry_accounts(&[cid]) > 0 {
+                                            app.show_toast("正在重新识别账号…");
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
@@ -4960,6 +5143,8 @@ unsafe fn run_pending_modal(host: HWND) {
                 client::set_pane_modal_open(false);
                 if do_exit_close_clients {
                     close_clients_report = app.exit_close_clients();
+                } else if do_restart_elevated {
+                    app.restart_elevated();
                 } else if app.pending_apply.is_some() {
                     app.apply_staged_update();
                 } else if do_exit {
@@ -5389,6 +5574,10 @@ unsafe fn run() {
         if let Ok(exe) = std::env::current_exe() {
             updater::wait_old_process_and_cleanup(old_pid, &exe);
         }
+    } else if let Some(old_pid) = startup_args.elevated_from {
+        if let Ok(exe) = std::env::current_exe() {
+            updater::wait_old_process_and_cleanup(old_pid, &exe);
+        }
     } else if let Ok(exe) = std::env::current_exe() {
         updater::cleanup_old_exe_with_retry(&exe, 1, Duration::ZERO);
     }
@@ -5669,7 +5858,11 @@ fn test_client(number: usize) -> Client {
         start_time: 1,
         key: String::new(),
         account: None,
+        account_aliases: Vec::new(),
         account_probes: 0,
+        account_attempt: 0,
+        account_failure: None,
+        account_failure_at: None,
         number,
         note: String::new(),
         tone: None,
@@ -5686,6 +5879,7 @@ fn test_client(number: usize) -> Client {
         count: 0,
         pending: None,
         failed: None,
+        needs_elevation: false,
         embedded: None,
     }
 }
@@ -5701,7 +5895,10 @@ fn avatar_result_rejects_old_request_or_reused_window() {
         pid: c.pid,
         avatar_at: Some(at),
         account: None,
+        account_aliases: Vec::new(),
         avatar: None,
+        account_attempt: None,
+        failure: None,
     };
     assert!(reply.matches(&c));
     c.avatar_probe_at = Some(at + Duration::from_millis(1));
@@ -5709,6 +5906,26 @@ fn avatar_result_rejects_old_request_or_reused_window() {
     c.avatar_probe_at = Some(at);
     c.id = client::next_client_id();
     assert!(!reply.matches(&c));
+
+    // 手动重新识别后，旧序号的账号失败结果必须被丢弃；未携带序号的纯头像结果仍可应用。
+    let mut c = test_client(2);
+    c.account_attempt = 3;
+    let mut probe = client::AccountResult {
+        id: c.id,
+        hwnd: c.hwnd as usize,
+        pid: c.pid,
+        avatar_at: None,
+        account: None,
+        account_aliases: Vec::new(),
+        avatar: None,
+        account_attempt: Some(2),
+        failure: Some(client::ACCOUNT_FAIL_UIA),
+    };
+    assert!(!probe.matches(&c));
+    probe.account_attempt = Some(3);
+    assert!(probe.matches(&c));
+    probe.account_attempt = None;
+    assert!(probe.matches(&c));
 }
 
 #[test]

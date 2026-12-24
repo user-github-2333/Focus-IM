@@ -324,7 +324,13 @@ fn is_account_key(key: &str) -> bool {
     key.starts_with("wechat:account:")
         || key.starts_with("qq:account:")
         || key.starts_with("feishu:account:")
+        || key.starts_with("rwork:account:")
+        || key.starts_with("lark:account:")
         || key.starts_with("dingtalk:account:")
+}
+
+fn account_matches(c: &client::Client, key: &str) -> bool {
+    c.account.as_deref() == Some(key) || c.account_aliases.iter().any(|alias| alias == key)
 }
 
 fn file() -> io::Result<PathBuf> {
@@ -369,6 +375,40 @@ impl Settings {
         fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
         fs::rename(temp, path)
     }
+    // 把旧版 feishu:account: 键上的备注/标识偏好/排序迁移到品牌账号键（如 rwork:account:）。
+    pub fn migrate_account_aliases(&mut self, c: &client::Client) -> bool {
+        let Some(account) = c.account.as_deref() else {
+            return false;
+        };
+        let mut changed = false;
+        for alias in &c.account_aliases {
+            if alias == account {
+                continue;
+            }
+            if let Some(note) = self.notes.remove(alias) {
+                self.notes.entry(account.to_owned()).or_insert(note);
+                changed = true;
+            }
+            if let Some(profile) = self.profiles.remove(alias) {
+                self.profiles.entry(account.to_owned()).or_insert(profile);
+                changed = true;
+            }
+            if let Some(pos) = self.order.iter().position(|(key, _)| key == alias) {
+                if self.order.iter().any(|(key, _)| key == account) {
+                    let (_, old_note) = self.order.remove(pos);
+                    if let Some(entry) = self.order.iter_mut().find(|(key, _)| key == account) {
+                        if entry.1.is_empty() && !old_note.is_empty() {
+                            entry.1 = old_note;
+                        }
+                    }
+                } else {
+                    self.order[pos].0 = account.to_owned();
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
     pub fn set_note(&mut self, c: &client::Client, note: &str) {
         if let Some(account) = &c.account {
             if note.is_empty() {
@@ -386,18 +426,25 @@ impl Settings {
     }
     pub fn profile_for(&self, c: &client::Client) -> Option<AccountProfile> {
         let account = c.account.as_deref()?;
-        self.profiles.get(account).cloned()
+        // 精确键优先，其次按旧版兼容键（feishu:account:/名称兜底）查找。
+        self.profiles.get(account).cloned().or_else(|| {
+            c.account_aliases
+                .iter()
+                .find_map(|alias| self.profiles.get(alias).cloned())
+        })
     }
     pub fn note_for(&self, c: &client::Client) -> Option<String> {
         if let Some(account) = &c.account {
-            if let Some(note) = self.notes.get(account) {
-                if !note.is_empty() {
-                    return Some(note.clone());
+            for key in std::iter::once(account).chain(c.account_aliases.iter()) {
+                if let Some(note) = self.notes.get(key) {
+                    if !note.is_empty() {
+                        return Some(note.clone());
+                    }
                 }
-            }
-            if let Some((_, note)) = self.order.iter().find(|(k, _)| k == account) {
-                if !note.is_empty() {
-                    return Some(note.clone());
+                if let Some((_, note)) = self.order.iter().find(|(k, _)| k == key) {
+                    if !note.is_empty() {
+                        return Some(note.clone());
+                    }
                 }
             }
         }
@@ -438,8 +485,8 @@ impl Settings {
         self.order = next;
     }
     pub fn rank(&self, c: &client::Client) -> usize {
-        if let Some(account) = &c.account {
-            if let Some(pos) = self.order.iter().position(|(key, _)| key == account) {
+        if c.account.is_some() {
+            if let Some(pos) = self.order.iter().position(|(key, _)| account_matches(c, key)) {
                 return pos;
             }
         }
@@ -1152,6 +1199,8 @@ fn tray_lifecycle() {
             badge_text: "工".into(),
             embedded: true,
             failed: None,
+            needs_elevation: false,
+            account_failure: None,
             unread: true,
             count: 3,
         }];
@@ -1392,7 +1441,11 @@ fn account_notes_persist_across_offline_and_restart() {
         start_time: 1,
         key: key.into(),
         account: account.map(str::to_string),
+        account_aliases: Vec::new(),
         account_probes: 0,
+        account_attempt: 0,
+        account_failure: None,
+        account_failure_at: None,
         number: 1,
         note: note.into(),
         tone: None,
@@ -1409,6 +1462,7 @@ fn account_notes_persist_across_offline_and_restart() {
         count: 0,
         pending: None,
         failed: None,
+        needs_elevation: false,
         embedded: None,
     };
     let mut s = Settings::default();
@@ -1469,6 +1523,86 @@ fn account_notes_persist_across_offline_and_restart() {
         "",
     );
     assert_eq!(s.note_for(&qq_again), None);
+}
+
+#[test]
+fn legacy_feishu_account_aliases_migrate_to_brand_key() {
+    let client = |account: Option<&str>, aliases: Vec<&str>, note: &str| client::Client {
+        id: client::next_client_id(),
+        generation: client::next_generation(),
+        kind: client::Kind::Feishu,
+        label: "\u{6da6}\u{5de5}\u{4f5c}",
+        hwnd: null_mut(),
+        pid: 1,
+        start_time: 1,
+        key: "300-ccc".into(),
+        account: account.map(str::to_string),
+        account_aliases: aliases.into_iter().map(str::to_owned).collect(),
+        account_probes: 0,
+        account_attempt: 0,
+        account_failure: None,
+        account_failure_at: None,
+        number: 1,
+        note: note.into(),
+        tone: None,
+        badge_mode: BadgeMode::Account,
+        avatar_path: None,
+        account_avatar: None,
+        avatar_probe_at: None,
+        avatar_rechecks_left: 0,
+        focus: null_mut(),
+        badge: false,
+        badge_count: 0,
+        flash: false,
+        tray_flash: false,
+        count: 0,
+        pending: None,
+        failed: None,
+        needs_elevation: false,
+        embedded: None,
+    };
+    let mut s = Settings::default();
+    let legacy_name = "feishu:account:\u{5218}\u{4fca}\u{6770}";
+    let legacy_id = "feishu:account:user_123";
+    let brand_key = "rwork:account:user_123";
+    s.notes.insert(legacy_name.to_owned(), "旧备注".into());
+    s.profiles.insert(
+        legacy_id.to_owned(),
+        AccountProfile {
+            tone: Some(3),
+            show_name: true,
+            mode: Some(BadgeMode::Initial),
+            avatar_path: Some("a.png".into()),
+        },
+    );
+    s.order.push(("wechat:account:Someone".into(), String::new()));
+    s.order.push((legacy_name.to_owned(), "旧备注".into()));
+
+    // 账号刚识别、尚未迁移时仍能通过旧键读到备注、头像标识与排序。
+    let before = client(
+        Some(brand_key),
+        vec![legacy_id, legacy_name],
+        "",
+    );
+    assert_eq!(s.note_for(&before).as_deref(), Some("旧备注"));
+    assert_eq!(s.profile_for(&before).map(|p| p.tone), Some(Some(3)));
+    assert_eq!(s.rank(&before), 1);
+    assert!(s.migrate_account_aliases(&before));
+    assert!(!s.migrate_account_aliases(&before));
+    assert!(!s.notes.contains_key(legacy_name));
+    assert!(!s.profiles.contains_key(legacy_id));
+    assert_eq!(s.notes.get(brand_key).map(String::as_str), Some("旧备注"));
+    assert_eq!(s.profiles.get(brand_key).and_then(|p| p.tone), Some(3));
+    assert_eq!(s.order[1].0, brand_key);
+    assert_eq!(s.order[1].1, "旧备注");
+
+    // 迁移后按新键记住备注与顺序，旧键不再重复保留。
+    let after = client(Some(brand_key), vec![legacy_id, legacy_name], "旧备注");
+    s.remember(&[after]);
+    assert_eq!(s.order.iter().filter(|(k, _)| k == brand_key).count(), 1);
+    assert!(!s.order.iter().any(|(k, _)| k == legacy_name));
+    let renamed = client(Some(brand_key), vec![legacy_name], "");
+    assert_eq!(s.note_for(&renamed).as_deref(), Some("旧备注"));
 }
 
 #[test]
@@ -1536,6 +1670,8 @@ fn unread_ranking_badges_and_tray_tip_utf16_truncation() {
         badge_text: "A".into(),
         embedded,
         failed: None,
+        needs_elevation: false,
+        account_failure: None,
         unread,
         count,
     };

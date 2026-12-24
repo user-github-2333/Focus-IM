@@ -8,6 +8,22 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+// 账号自动识别最大尝试次数；超过后保留手动“重新识别账号”入口并展示失败原因。
+pub const ACCOUNT_AUTO_PROBES: u8 = 8;
+pub const ACCOUNT_FAIL_WINDOW: &str = "窗口已变化或无响应";
+pub const ACCOUNT_FAIL_UIA: &str = "系统 UIA 不可用";
+pub const ACCOUNT_FAIL_CONTROL: &str = "未找到账号控件";
+pub const ACCOUNT_FAIL_EMPTY: &str = "未读取到账号信息";
+pub const ACCOUNT_FAIL_FEISHU_PROFILE: &str = "本机资料无账号信息";
+pub const ACCOUNT_FAIL_FEISHU_ID: &str = "资料缺少账号标识";
+pub const ACCOUNT_FAIL_EXHAUSTED: &str = "多次尝试后仍未识别";
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -724,7 +740,14 @@ pub struct Client {
     pub start_time: u64,
     pub key: String,
     pub account: Option<String>,
+    // 兼容旧版 feishu:account: 键，账号资料识别后同时记录，用于配置迁移读取。
+    pub account_aliases: Vec<String>,
     pub account_probes: u8,
+    // 每次账号识别请求的递增序号，用于丢弃过期结果。
+    pub account_attempt: u64,
+    // 最近一次账号识别失败原因与时间；识别成功后清空。
+    pub account_failure: Option<&'static str>,
+    pub account_failure_at: Option<Instant>,
     pub number: usize,
     pub note: String,
     pub tone: Option<usize>,
@@ -742,6 +765,8 @@ pub struct Client {
     // 按窗口记录本次尚未查看的提醒，拖拽改变顺序不会改变目标。
     pub pending: Option<Instant>,
     pub failed: Option<&'static str>,
+    // 接入失败是否由“客户端为管理员、宿主为普通权限”导致，需要以管理员身份重启宿主。
+    pub needs_elevation: bool,
     pub embedded: Option<Embedded>,
 }
 
@@ -1022,6 +1047,53 @@ unsafe fn process_image_path(pid: u32) -> Option<PathBuf> {
     ok.then(|| PathBuf::from(OsString::from_wide(&path[..len as usize])))
 }
 
+// 查询目标进程令牌是否处于提升（管理员）状态；无法打开令牌时返回 None。
+unsafe fn process_is_elevated(pid: u32) -> Option<bool> {
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut token: HANDLE = null_mut();
+    let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+    CloseHandle(process);
+    if !opened || token.is_null() {
+        return None;
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0u32;
+    let ok = GetTokenInformation(
+        token,
+        TokenElevation,
+        (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+        size_of::<TOKEN_ELEVATION>() as u32,
+        &mut returned,
+    ) != 0;
+    CloseHandle(token);
+    ok.then_some(elevation.TokenIsElevated != 0)
+}
+
+pub fn is_elevated() -> bool {
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe { process_is_elevated(GetCurrentProcessId()).unwrap_or(false) })
+}
+
+// 根据当前进程与目标客户端令牌的权限级别，给出接入失败的明确原因。
+// 返回 (文案, 是否需要“以管理员身份重启 Focus Window”)。
+pub unsafe fn privilege_failure(pid: u32) -> Option<(&'static str, bool)> {
+    let host = is_elevated();
+    match (host, process_is_elevated(pid)) {
+        (false, Some(true)) => Some((
+            "需要管理员权限：请以管理员身份重启 Focus Window 后重试。",
+            true,
+        )),
+        (true, Some(false)) => Some((
+            "权限不一致：请让 Focus Window 与客户端以相同权限运行后重试。",
+            false,
+        )),
+        _ => None,
+    }
+}
+
 unsafe fn identity(kind: Kind, w: HWND, pid: u32) -> Option<(String, u64)> {
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if process.is_null() {
@@ -1273,7 +1345,11 @@ pub unsafe fn discover() -> Vec<Client> {
                     start_time,
                     key,
                     account: None,
+                    account_aliases: Vec::new(),
                     account_probes: 0,
+                    account_attempt: 0,
+                    account_failure: None,
+                    account_failure_at: None,
                     number: 0,
                     note: String::new(),
                     tone: None,
@@ -1290,6 +1366,7 @@ pub unsafe fn discover() -> Vec<Client> {
                     tray_flash: false,
                     pending: None,
                     failed: None,
+                    needs_elevation: false,
                     embedded: None,
                 });
             }
@@ -1535,8 +1612,13 @@ impl Client {
             || identity(self.kind, w, self.pid).map(|(k, _)| k).as_ref() != Some(&self.key)
             || IsHungAppWindow(w) != 0
         {
-            let msg = "接入失败，窗口暂时没有响应。请确认客户端可用后重试。";
+            let (msg, needs_elevation) = if let Some((msg, need)) = privilege_failure(self.pid) {
+                (msg, need)
+            } else {
+                ("接入失败，窗口暂时没有响应。请确认客户端可用后重试。", false)
+            };
             self.failed = Some(msg);
+            self.needs_elevation = needs_elevation;
             return Err(msg);
         }
         let mut placement = WINDOWPLACEMENT {
@@ -1546,6 +1628,7 @@ impl Client {
         if GetWindowPlacement(w, &mut placement) == 0 {
             let msg = "无法记录窗口位置，已保持独立窗口。";
             self.failed = Some(msg);
+            self.needs_elevation = false;
             return Err(msg);
         }
         // QQ NT 通常为 PMv1、钉钉为 SystemAware，而宿主是 PMv2；只在创建本进程的容器时
@@ -1580,12 +1663,14 @@ impl Client {
         if pane.is_null() {
             let msg = "无法创建窗口容器。";
             self.failed = Some(msg);
+            self.needs_elevation = false;
             return Err(msg);
         }
         if AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(pane), dpi) == 0 {
             DestroyWindow(pane);
             let msg = "窗口与容器的 DPI 模式不一致，已保留独立窗口。请检查应用兼容性设置。";
             self.failed = Some(msg);
+            self.needs_elevation = false;
             return Err(msg);
         }
         SetWindowLongPtrW(
@@ -1728,6 +1813,7 @@ impl Client {
                 }
                 self.generation = next_generation();
                 self.failed = None;
+                self.needs_elevation = false;
                 self.embedded = Some(saved);
                 if let Some(fg) = prev_fg {
                     if !fg.is_null() && IsWindow(fg) != 0 {
@@ -1750,8 +1836,12 @@ impl Client {
         }
         saved.restore(w, false);
         DestroyWindow(pane);
-        let msg = "接入失败。请确认两个程序以相同权限运行，且窗口已从其他管理器弹出。";
+        let (msg, needs_elevation) = privilege_failure(self.pid).unwrap_or((
+            "接入失败。请确认两个程序以相同权限运行，且窗口已从其他管理器弹出。",
+            false,
+        ));
         self.failed = Some(msg);
+        self.needs_elevation = needs_elevation;
         Err(msg)
     }
     pub unsafe fn hide_qq_tab(&self, taskbar: &mut notify::TaskbarBadge, force: bool) {
@@ -2682,6 +2772,9 @@ pub enum UiaRequest {
         hwnd: usize,
         pid: u32,
         kind: Kind,
+        want_account: bool,
+        // 仅账号识别请求携带序号；纯头像刷新请求为 None。
+        account_attempt: Option<u64>,
     },
     FocusUnread {
         hwnd: usize,
@@ -2700,13 +2793,22 @@ pub struct AccountResult {
     pub hwnd: usize,
     pub pid: u32,
     pub account: Option<String>,
+    pub account_aliases: Vec<String>,
     pub avatar: Option<Avatar>,
+    pub account_attempt: Option<u64>,
+    // 仅当本次请求要求识别账号且未识别成功时携带诊断原因。
+    pub failure: Option<&'static str>,
 }
 
 impl AccountResult {
     pub fn matches(&self, c: &Client) -> bool {
-        c.id == self.id && c.hwnd as usize == self.hwnd && c.pid == self.pid
+        c.id == self.id
+            && c.hwnd as usize == self.hwnd
+            && c.pid == self.pid
             && (self.avatar_at.is_none() || self.avatar_at == c.avatar_probe_at)
+            && self
+                .account_attempt
+                .is_none_or(|attempt| attempt == c.account_attempt)
     }
 }
 
@@ -3204,15 +3306,6 @@ unsafe fn feishu_avatar_rect(hwnd: HWND) -> Option<windows::Win32::Foundation::R
 // ===== 润工作头像：读取本地 profile 中当前用户的 avatar 地址并下载真实头像 =====
 // Local Storage(LevelDB) 中保存的是 base64 编码的当前用户资料 JSON，只提取头像 URL，不触碰或记录任何令牌。
 
-unsafe fn is_rwork_process(pid: u32) -> bool {
-    process_image_path(pid)
-        .and_then(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        })
-        .is_some_and(|name| name.starts_with("rwork"))
-}
-
 fn base64_decode_loose(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() * 3 / 4 + 3);
     let mut buf = 0u32;
@@ -3244,30 +3337,114 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn json_hex4(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let mut value = 0u32;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        value = (value << 4) | digit;
+    }
+    Some(value)
+}
+
+fn json_unescape(raw: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            let start = i;
+            while i < raw.len() && raw[i] != b'\\' {
+                i += 1;
+            }
+            out.push_str(std::str::from_utf8(&raw[start..i]).ok()?);
+            continue;
+        }
+        i += 1;
+        let esc = *raw.get(i)?;
+        i += 1;
+        match esc {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000c}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let hi = json_hex4(raw.get(i..i + 4)?)?;
+                i += 4;
+                let code = if (0xD800..=0xDBFF).contains(&hi) {
+                    if raw.get(i..i + 2)? != b"\\u" {
+                        return None;
+                    }
+                    let lo = json_hex4(raw.get(i + 2..i + 6)?)?;
+                    if !(0xDC00..=0xDFFF).contains(&lo) {
+                        return None;
+                    }
+                    i += 6;
+                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                } else if (0xDC00..=0xDFFF).contains(&hi) {
+                    return None;
+                } else {
+                    hi
+                };
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 fn json_string_field(bytes: &[u8], key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let mut pos = 0usize;
     while let Some(rel) = find_bytes(&bytes[pos..], needle.as_bytes()) {
-        let mut i = pos + rel + needle.len();
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+        let after_key = pos + rel + needle.len();
+        let mut i = after_key;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if bytes.get(i) == Some(&b'"') {
+        if bytes.get(i) == Some(&b':') {
             i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'"' {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if i < bytes.len() {
-                if let Ok(value) = std::str::from_utf8(&bytes[start..i]) {
-                    if !value.is_empty() {
-                        return Some(value.to_owned());
+            if bytes.get(i) == Some(&b'"') {
+                i += 1;
+                let start = i;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    if escaped {
+                        escaped = false;
+                        i += 1;
+                        continue;
                     }
+                    if bytes[i] == b'\\' {
+                        escaped = true;
+                        i += 1;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
                 }
+                if i < bytes.len() {
+                    return json_unescape(&bytes[start..i]).filter(|value| !value.is_empty());
+                }
+                return None;
             }
-            return None;
         }
-        pos = pos + rel + needle.len();
+        pos = after_key;
         if pos >= bytes.len() {
             break;
         }
@@ -3289,12 +3466,62 @@ fn avatar_url_from_profile_json(bytes: &[u8]) -> Option<String> {
     None
 }
 
+// 飞书系客户端身份：仅从本地 profile 的 base64 JSON 记录提取稳定身份字段与头像 URL，
+// 不读取也不保存 access_token 等任何令牌。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProfileIdentity {
+    user_id: Option<String>,
+    open_id: Option<String>,
+    union_id: Option<String>,
+    name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+impl ProfileIdentity {
+    fn stable_id(&self) -> Option<&str> {
+        [self.user_id.as_deref(), self.open_id.as_deref(), self.union_id.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        self.name.as_deref().map(str::trim).filter(|name| !name.is_empty())
+    }
+
+    // 用于判断不同记录是否属于同一账号，避免非润工作客户端在多个身份间串号。
+    fn discriminator(&self) -> Option<String> {
+        self.stable_id()
+            .map(str::to_owned)
+            .or_else(|| self.display_name().map(|name| format!("name:{name}")))
+    }
+}
+
+fn valid_profile_id(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(|c| c.is_control()))
+}
+
+fn profile_identity_from_json(bytes: &[u8]) -> Option<ProfileIdentity> {
+    let ident = ProfileIdentity {
+        user_id: valid_profile_id(json_string_field(bytes, "user_id")),
+        open_id: valid_profile_id(json_string_field(bytes, "open_id")),
+        union_id: valid_profile_id(json_string_field(bytes, "union_id")),
+        name: valid_profile_id(json_string_field(bytes, "name")),
+        avatar_url: avatar_url_from_profile_json(bytes),
+    };
+    (ident.discriminator().is_some() || ident.avatar_url.is_some()).then_some(ident)
+}
+
 fn base64_is_alphabet(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
 }
 
-fn avatar_urls_in_leveldb_bytes(data: &[u8]) -> Vec<String> {
-    let mut urls = Vec::new();
+// 扫描 LevelDB 文件里的 base64 记录，仅返回包含身份字段的记录。
+fn identities_in_leveldb_bytes(data: &[u8]) -> Vec<ProfileIdentity> {
+    let mut found = Vec::new();
     let mut i = 0usize;
     while i < data.len() {
         if !base64_is_alphabet(data[i]) {
@@ -3313,14 +3540,70 @@ fn avatar_urls_in_leveldb_bytes(data: &[u8]) -> Vec<String> {
         if decoded.len() < 32 {
             continue;
         }
-        if let Some(url) = avatar_url_from_profile_json(&decoded) {
-            urls.push(url);
+        if let Some(ident) = profile_identity_from_json(&decoded) {
+            found.push(ident);
         }
     }
-    urls
+    found
 }
 
-fn find_rwork_avatar_url() -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeishuBrand {
+    Rwork,
+    Lark,
+    Feishu,
+}
+
+impl FeishuBrand {
+    fn from_process(pid: u32) -> Self {
+        let exe = unsafe { process_image_path(pid) }
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default();
+        if exe.starts_with("rwork") {
+            Self::Rwork
+        } else if exe.starts_with("lark") {
+            Self::Lark
+        } else {
+            Self::Feishu
+        }
+    }
+
+    fn account_prefix(self) -> &'static str {
+        match self {
+            Self::Rwork => "rwork:account:",
+            Self::Lark => "lark:account:",
+            Self::Feishu => "feishu:account:",
+        }
+    }
+}
+
+fn feishu_account_key(prefix: &str, ident: &ProfileIdentity) -> Option<(String, Vec<String>)> {
+    // 稳定标识优先：user_id > open_id > union_id；仅当全部缺失时才退回昵称。
+    let suffix = ident
+        .stable_id()
+        .map(str::to_owned)
+        .or_else(|| ident.display_name().map(str::to_owned))?;
+    let key = format!("{prefix}{suffix}");
+    let mut aliases = Vec::new();
+    if prefix != "feishu:account:" {
+        let legacy = format!("feishu:account:{suffix}");
+        if legacy != key {
+            aliases.push(legacy);
+        }
+        if let Some(name) = ident.display_name() {
+            let legacy_name = format!("feishu:account:{name}");
+            if legacy_name != key && !aliases.contains(&legacy_name) {
+                aliases.push(legacy_name);
+            }
+        }
+    }
+    Some((key, aliases))
+}
+
+// 扫描本机飞书系 profile：
+// - 润工作：取最新（mtime 最大）的身份记录；
+// - Lark/飞书：若存在多个不同身份则放弃，避免把其他账号的身份显示到当前窗口。
+fn find_feishu_identity(brand: FeishuBrand) -> Option<ProfileIdentity> {
     use std::time::UNIX_EPOCH;
     let appdata = std::env::var_os("APPDATA")?;
     let mut files: Vec<(u128, PathBuf)> = Vec::new();
@@ -3373,17 +3656,57 @@ fn find_rwork_avatar_url() -> Option<String> {
             }
         }
     }
-    files.sort_by_key(|(mtime, _)| *mtime);
-    let mut latest: Option<String> = None;
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut identities: Vec<ProfileIdentity> = Vec::new();
     for (_, path) in files {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        for url in avatar_urls_in_leveldb_bytes(&bytes) {
-            latest = Some(url);
+        for ident in identities_in_leveldb_bytes(&bytes) {
+            let same = ident.discriminator().is_some_and(|key| {
+                identities
+                    .iter()
+                    .any(|seen| seen.discriminator().as_deref() == Some(key.as_str()))
+            });
+            if same {
+                if let Some(pos) = identities.iter().position(|seen| {
+                    seen.discriminator() == ident.discriminator()
+                }) {
+                    // 同一身份以较新的记录为准；保留旧记录里缺失的字段，
+                    // 并移到末尾使顺序反映最近出现时间（润工作取最新一条）。
+                    let slot = identities.remove(pos);
+                    let merged = ProfileIdentity {
+                        user_id: ident.user_id.clone().or_else(|| slot.user_id.clone()),
+                        open_id: ident.open_id.clone().or_else(|| slot.open_id.clone()),
+                        union_id: ident.union_id.clone().or_else(|| slot.union_id.clone()),
+                        name: ident.name.clone().or_else(|| slot.name.clone()),
+                        avatar_url: ident.avatar_url.clone().or_else(|| slot.avatar_url.clone()),
+                    };
+                    identities.push(merged);
+                }
+            } else {
+                identities.push(ident);
+            }
         }
     }
-    latest
+    select_feishu_identity(brand, identities)
+}
+
+// 按最近出现时间排序后选择身份：润工作取最新一条；Lark/飞书仅在唯一身份时采用，避免串号。
+fn select_feishu_identity(
+    brand: FeishuBrand,
+    mut identities: Vec<ProfileIdentity>,
+) -> Option<ProfileIdentity> {
+    match brand {
+        FeishuBrand::Rwork => identities.pop(),
+        FeishuBrand::Lark | FeishuBrand::Feishu => {
+            if identities.len() == 1 {
+                identities.pop()
+            } else {
+                None
+            }
+        }
+    }
 }
 
 struct GdiplusDecodeApi {
@@ -3548,61 +3871,135 @@ unsafe fn decode_image_to_avatar(bytes: &[u8]) -> Option<Avatar> {
     })
 }
 
-fn rwork_profile_avatar() -> Option<Avatar> {
-    static CACHE: Mutex<Option<(String, Option<Avatar>, Instant)>> = Mutex::new(None);
-    let url = find_rwork_avatar_url()?;
+fn feishu_profile_avatar(account_key: &str, url: &str) -> Option<Avatar> {
+    // 按“账号键 + URL”缓存，切换账号或头像地址变化时不会复用旧图。
+    static CACHE: Mutex<Option<(String, String, Option<Avatar>, Instant)>> = Mutex::new(None);
     if let Ok(cache) = CACHE.lock() {
-        if let Some((cached_url, cached_avatar, at)) = cache.as_ref() {
-            if *cached_url == url && at.elapsed() < Duration::from_secs(90) {
+        if let Some((cached_key, cached_url, cached_avatar, at)) = cache.as_ref() {
+            if cached_key == account_key
+                && cached_url == url
+                && at.elapsed() < Duration::from_secs(90)
+            {
                 return cached_avatar.clone();
             }
         }
     }
-    let bytes = unsafe { updater::download_small_file(&url, 5000) };
+    let bytes = unsafe { updater::download_small_file(url, 5000) };
     let avatar = bytes.and_then(|b| unsafe { decode_image_to_avatar(&b) });
     if avatar.as_ref().is_some_and(Avatar::is_achromatic) {
         // 纯色占位图不是真实头像，保留给下次探测继续刷新。
         return None;
     }
     if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((url, avatar.clone(), Instant::now()));
+        *cache = Some((account_key.to_owned(), url.to_owned(), avatar.clone(), Instant::now()));
     }
     avatar
 }
 
+struct ProbeOutcome {
+    account: Option<String>,
+    account_aliases: Vec<String>,
+    avatar: Option<Avatar>,
+    // 请求了账号但未能确认时的诊断原因；用于手动重试时向用户说明。
+    failure: Option<&'static str>,
+}
+
+unsafe fn probe_feishu_account(
+    hwnd: HWND,
+    pid: u32,
+    want_avatar: bool,
+    allow_screen: bool,
+) -> Result<ProbeOutcome, &'static str> {
+    let brand = FeishuBrand::from_process(pid);
+    let identity = find_feishu_identity(brand);
+    let mut account = None;
+    let mut aliases = Vec::new();
+    let mut failure: Option<&'static str> = None;
+    match identity.as_ref() {
+        None => failure = Some(ACCOUNT_FAIL_FEISHU_PROFILE),
+        Some(ident) => match feishu_account_key(brand.account_prefix(), ident) {
+            Some((key, alias_list)) => {
+                account = Some(key);
+                aliases = alias_list;
+            }
+            None => failure = Some(ACCOUNT_FAIL_FEISHU_ID),
+        },
+    }
+    if !want_avatar {
+        if account.is_some() {
+            return Ok(ProbeOutcome {
+                account,
+                account_aliases: aliases,
+                avatar: None,
+                failure: None,
+            });
+        }
+        return Err(failure.unwrap_or(ACCOUNT_FAIL_EMPTY));
+    }
+    // 优先使用同一身份记录中的头像 URL 下载真实头像；失败（未登录/网络不可达/占位图）回退像素采样。
+    if let (Some(key), Some(ident)) = (account.as_deref(), identity.as_ref()) {
+        if let Some(url) = ident.avatar_url.as_deref() {
+            if let Some(avatar) = feishu_profile_avatar(key, url) {
+                return Ok(ProbeOutcome {
+                    account,
+                    account_aliases: aliases,
+                    avatar: Some(avatar),
+                    failure: None,
+                });
+            }
+        }
+    }
+    let avatar = feishu_avatar_rect(hwnd)
+        .and_then(|br| capture_avatar_from_rect(hwnd, Kind::Feishu, br, allow_screen));
+    if account.is_none() && avatar.is_none() {
+        return Err(failure.unwrap_or(ACCOUNT_FAIL_FEISHU_PROFILE));
+    }
+    Ok(ProbeOutcome {
+        account,
+        account_aliases: aliases,
+        avatar,
+        failure,
+    })
+}
+
 // 仅通过 Windows 标准 UIA 读取窗口左上角头像按钮的公开 Name 与头像小区域，绝不读进程内存或聊天内容。
+// 飞书系仅读取本机客户端自身的登录资料（身份字段与头像地址）。
 unsafe fn probe_account(
-    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    uia: Option<&windows::Win32::UI::Accessibility::IUIAutomation>,
     hwnd: HWND,
     pid: u32,
     kind: Kind,
     want_avatar: bool,
     allow_screen: bool,
-) -> Option<(Option<String>, Option<Avatar>)> {
+) -> Result<ProbeOutcome, &'static str> {
     use windows::Win32::System::Variant::VariantClear;
     use windows::Win32::UI::Accessibility::{
         TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
         UIA_ControlTypePropertyId, UIA_ImageControlTypeId,
     };
-    // 飞书系没有可访问的 UIA 树，账号名读不到，但左上角头像仍可按固定几何采集。
     if kind == Kind::Feishu {
-        if !want_avatar {
-            return None;
-        }
-        // 润工作优先从其本地 profile 的当前用户 JSON 读取头像地址并下载真实头像；
-        // 失败（未登录/网络不可达/资料未落盘）再回退到像素截图。
-        if is_rwork_process(pid) {
-            if let Some(avatar) = rwork_profile_avatar() {
-                return Some((None, Some(avatar)));
-            }
-        }
-        return feishu_avatar_rect(hwnd)
-            .and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen))
-            .map(|avatar| (None, Some(avatar)));
+        return probe_feishu_account(hwnd, pid, want_avatar, allow_screen);
     }
+    let Some(uia) = uia else {
+        return Err(ACCOUNT_FAIL_UIA);
+    };
+    let outcome = |account: Option<String>, avatar: Option<Avatar>| ProbeOutcome {
+        failure: if account.is_none() {
+            Some(if want_avatar && avatar.is_some() {
+                ACCOUNT_FAIL_EMPTY
+            } else {
+                ACCOUNT_FAIL_CONTROL
+            })
+        } else {
+            None
+        },
+        account,
+        account_aliases: Vec::new(),
+        avatar,
+    };
     let root = uia
         .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd))
-        .ok()?;
+        .map_err(|_| ACCOUNT_FAIL_UIA)?;
     let find_by_class = |el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
                          class_name: &str| {
         let mut val = variant_bstr(class_name);
@@ -3621,22 +4018,33 @@ unsafe fn probe_account(
                 .ok()?;
             card.FindFirst(TreeScope_Descendants, &cond).ok()
         }),
-        // 飞书系（润工作/飞书/Lark）Chromium 默认未开放 UIA 树，账号名与头像改用像素采样兜底。
+        // 飞书系（润工作/飞书/Lark）Chromium 默认未开放 UIA 树，账号名与头像改用本地资料与像素采样。
         Kind::Feishu => None,
         // 钉钉 Qt 树可访问：左侧身份按钮 Name 即昵称，头像标签是 45×45 的 QLabel。
         Kind::DingTalk => {
             find_by_class_aid_suffix(uia, &root, "QPushButton", "navigator_identity_view")
         }
-    }?;
-    if kind == Kind::WeChat && target.CurrentProcessId().ok()? != root.CurrentProcessId().ok()? {
-        return None;
+    }
+    .ok_or(ACCOUNT_FAIL_CONTROL)?;
+    if kind == Kind::WeChat
+        && target
+            .CurrentProcessId()
+            .ok()
+            .zip(root.CurrentProcessId().ok())
+            .is_none_or(|(a, b)| a != b)
+    {
+        return Err(ACCOUNT_FAIL_WINDOW);
     }
     let account = target
         .CurrentName()
         .ok()
         .and_then(|s| parse_account_name(kind, &s.to_string()));
     if !want_avatar {
-        return Some((account, None));
+        return if account.is_some() {
+            Ok(outcome(account, None))
+        } else {
+            Err(ACCOUNT_FAIL_EMPTY)
+        };
     }
     // QQ 优先定位头像容器内的纯图像子元素，避开外层容器角落的状态图标；微信直接取 ContactHeadView。
     let avatar_rect = match kind {
@@ -3662,14 +4070,23 @@ unsafe fn probe_account(
     let avatar = avatar_rect.and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen));
     if avatar.is_some() && kind == Kind::WeChat
         && (target.CurrentBoundingRectangle().ok() != avatar_rect
-            || parse_account_name(kind, &target.CurrentName().ok()?.to_string()) != account)
+            || target
+                .CurrentName()
+                .ok()
+                .and_then(|name| parse_account_name(kind, &name.to_string()))
+                != account)
     {
-        return None;
+        // 采样期间账号切换：丢弃本次头像，避免把旧账号头像留给新账号。
+        return if account.is_some() {
+            Ok(outcome(account, None))
+        } else {
+            Err(ACCOUNT_FAIL_WINDOW)
+        };
     }
     if account.is_none() && avatar.is_none() {
-        return None;
+        return Err(ACCOUNT_FAIL_EMPTY);
     }
-    Some((account, avatar))
+    Ok(outcome(account, avatar))
 }
 
 unsafe fn find_by_str_prop(
@@ -4725,9 +5142,6 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
         let mut last_focused: std::collections::HashMap<(usize, u64), usize> =
             std::collections::HashMap::new();
         while let Ok(job) = rx.recv() {
-            let Some(ref uia) = uia else {
-                continue;
-            };
             match job {
                 UiaRequest::ProbeAccount {
                     id,
@@ -4736,31 +5150,61 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     hwnd,
                     pid,
                     kind,
+                    want_account,
+                    account_attempt,
                 } => {
+                    let send = |result: AccountResult| {
+                        if out_tx.send(result).is_ok() {
+                            PostMessageW(owner as _, ACCOUNT_READY, 0, 0);
+                        }
+                    };
+                    let fail = |reason: &'static str| AccountResult {
+                        id,
+                        avatar_at,
+                        hwnd,
+                        pid,
+                        account: None,
+                        account_aliases: Vec::new(),
+                        avatar: None,
+                        account_attempt,
+                        failure: (want_account || avatar_at.is_some()).then_some(reason),
+                    };
                     let hwnd_ptr = hwnd as HWND;
                     let mut cur_pid = 0;
                     if GetWindowThreadProcessId(hwnd_ptr, &mut cur_pid) == 0
                         || cur_pid != pid
                         || IsHungAppWindow(hwnd_ptr) != 0
                     {
+                        send(fail(ACCOUNT_FAIL_WINDOW));
                         continue;
                     }
-                    if let Some((account, avatar)) =
-                        probe_account(uia, hwnd_ptr, pid, kind, avatar_at.is_some(), allow_screen)
-                    {
-                        if out_tx
-                            .send(AccountResult {
+                    match probe_account(
+                        uia.as_ref(),
+                        hwnd_ptr,
+                        pid,
+                        kind,
+                        avatar_at.is_some(),
+                        allow_screen,
+                    ) {
+                        Ok(outcome) => {
+                            let failure = if want_account && outcome.account.is_none() {
+                                Some(outcome.failure.unwrap_or(ACCOUNT_FAIL_EMPTY))
+                            } else {
+                                None
+                            };
+                            send(AccountResult {
                                 id,
                                 avatar_at,
                                 hwnd,
                                 pid,
-                                account,
-                                avatar,
-                            })
-                            .is_ok()
-                        {
-                            PostMessageW(owner as _, ACCOUNT_READY, 0, 0);
+                                account: outcome.account,
+                                account_aliases: outcome.account_aliases,
+                                avatar: outcome.avatar,
+                                account_attempt,
+                                failure,
+                            });
                         }
+                        Err(reason) => send(fail(reason)),
                     }
                 }
                 UiaRequest::FocusUnread {
@@ -4772,6 +5216,9 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     pane,
                     after_current,
                 } => {
+                    let Some(ref uia) = uia else {
+                        continue;
+                    };
                     if !focus_gen_active(cancel_gen) {
                         continue;
                     }
@@ -5779,6 +6226,188 @@ mod edge_tests {
             DestroyWindow(wx_pane);
             DestroyWindow(qq_pane);
             DestroyWindow(host);
+        }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    fn b64_encode(src: &[u8]) -> String {
+        const ALPHABET: &[u8] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in src.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+            out.push(ALPHABET[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(b[2] & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn json_string_field_handles_escapes_and_unicode() {
+        let raw = br#"{"other":"a\"b\\c","name":"\u5218\u4fca\u6770","url":"https:\/\/example.com\/a\/b.png","broken":"\uD83D","token":"x"}"#;
+        let text = String::from_utf8_lossy(raw);
+        assert_eq!(json_string_field(text.as_bytes(), "name").as_deref(), Some("刘俊杰"));
+        assert_eq!(
+            json_string_field(text.as_bytes(), "url").as_deref(),
+            Some("https://example.com/a/b.png")
+        );
+        assert_eq!(json_string_field(text.as_bytes(), "other").as_deref(), Some("a\"b\\c"));
+        assert_eq!(json_string_field(text.as_bytes(), "broken"), None);
+        assert_eq!(json_string_field(text.as_bytes(), "missing"), None);
+    }
+
+    #[test]
+    fn profile_identity_extracts_only_identity_fields_not_tokens() {
+        let json = br#"{
+            "open_id":"ou_abc",
+            "avatar_big":"https://example.com/big.png",
+            "avatar_middle":"https://example.com/mid.png",
+            "access_token":"secret-token",
+            "refresh_token":"secret-refresh",
+            "App_Token":"secret-app",
+            "user_id":"user_123",
+            "union_id":"on_xyz",
+            "name":"\u5218\u4fca\u6770"
+        }"#;
+        let ident = profile_identity_from_json(json).expect("identity");
+        assert_eq!(ident.user_id.as_deref(), Some("user_123"));
+        assert_eq!(ident.open_id.as_deref(), Some("ou_abc"));
+        assert_eq!(ident.union_id.as_deref(), Some("on_xyz"));
+        assert_eq!(ident.name.as_deref(), Some("刘俊杰"));
+        assert_eq!(ident.avatar_url.as_deref(), Some("https://example.com/mid.png"));
+        assert_eq!(ident.stable_id(), Some("user_123"));
+        // 只有令牌等非身份字段时不产生身份，也绝不把令牌当作账号标识。
+        let token_only = br#"{"access_token":"secret-token","refresh_token":"secret-refresh"}"#;
+        assert_eq!(profile_identity_from_json(token_only), None);
+    }
+
+    #[test]
+    fn profile_avatar_url_rejects_non_http_and_control_chars() {
+        let bad_scheme = br#"{"user_id":"u1","avatar_middle":"file:///c:/x.png"}"#;
+        let ident = profile_identity_from_json(bad_scheme).unwrap();
+        assert_eq!(ident.avatar_url, None);
+        let bad_chars = br#"{"user_id":"u1","avatar_middle":"https://example.com/a b.png"}"#;
+        let ident = profile_identity_from_json(bad_chars).unwrap();
+        assert_eq!(ident.avatar_url, None);
+        let id = json_string_field(br#"{"user_id":" bad\u0001 "}"#, "user_id").unwrap();
+        assert_eq!(valid_profile_id(Some(id)), None);
+    }
+
+    #[test]
+    fn leveldb_scan_finds_base64_identity_record_among_noise() {
+        let json = br#"{"open_id":"ou_abc","avatar_big":"https://example.com/a.png","access_token":"secret-token","user_id":"user_123","union_id":"on_xyz","name":"\u5218\u4fca\u6770","padding":"...................................................................................................."}"#;
+        let encoded = b64_encode(json);
+        assert!(encoded.len() >= 120);
+        let mut blob = vec![0u8, 1, 2, 0xff];
+        blob.extend_from_slice(encoded.as_bytes());
+        blob.extend_from_slice(b"\x00\x00\xfftail");
+        let found = identities_in_leveldb_bytes(&blob);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].user_id.as_deref(), Some("user_123"));
+        assert_eq!(found[0].open_id.as_deref(), Some("ou_abc"));
+        assert_eq!(found[0].name.as_deref(), Some("刘俊杰"));
+        assert_eq!(found[0].avatar_url.as_deref(), Some("https://example.com/a.png"));
+        // 不含身份记录的普通数据不产生结果。
+        assert!(identities_in_leveldb_bytes(b"\x00random base64 run ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/====\xff").is_empty());
+    }
+
+    #[test]
+    fn feishu_account_key_uses_brand_prefix_and_legacy_aliases() {
+        let ident = ProfileIdentity {
+            user_id: Some("user_123".into()),
+            open_id: Some("ou_abc".into()),
+            union_id: Some("on_xyz".into()),
+            name: Some("刘俊杰".into()),
+            avatar_url: None,
+        };
+        let (key, aliases) = feishu_account_key("rwork:account:", &ident).unwrap();
+        assert_eq!(key, "rwork:account:user_123");
+        assert!(aliases.contains(&"feishu:account:user_123".to_owned()));
+        assert!(aliases.contains(&"feishu:account:刘俊杰".to_owned()));
+        assert!(!aliases.contains(&key));
+        let (key, aliases) = feishu_account_key("lark:account:", &ident).unwrap();
+        assert_eq!(key, "lark:account:user_123");
+        assert!(aliases.contains(&"feishu:account:user_123".to_owned()));
+        let (key, aliases) = feishu_account_key("feishu:account:", &ident).unwrap();
+        assert_eq!(key, "feishu:account:user_123");
+        assert!(aliases.is_empty());
+
+        let only_open = ProfileIdentity {
+            open_id: Some("ou_only".into()),
+            ..Default::default()
+        };
+        let (key, aliases) = feishu_account_key("rwork:account:", &only_open).unwrap();
+        assert_eq!(key, "rwork:account:ou_only");
+        assert!(aliases.contains(&"feishu:account:ou_only".to_owned()));
+
+        let only_name = ProfileIdentity {
+            name: Some("同名用户".into()),
+            ..Default::default()
+        };
+        let (key, aliases) = feishu_account_key("rwork:account:", &only_name).unwrap();
+        assert_eq!(key, "rwork:account:同名用户");
+        assert!(aliases.contains(&"feishu:account:同名用户".to_owned()));
+
+        let empty = ProfileIdentity::default();
+        assert_eq!(feishu_account_key("rwork:account:", &empty), None);
+    }
+
+    #[test]
+    fn feishu_identity_selection_picks_latest_for_rwork_only() {
+        let a = ProfileIdentity {
+            user_id: Some("a".into()),
+            ..Default::default()
+        };
+        let b = ProfileIdentity {
+            user_id: Some("b".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_feishu_identity(FeishuBrand::Rwork, vec![a.clone(), b.clone()])
+                .and_then(|i| i.user_id),
+            Some("b".to_owned())
+        );
+        assert_eq!(
+            select_feishu_identity(FeishuBrand::Lark, vec![a.clone(), b.clone()]),
+            None
+        );
+        assert_eq!(
+            select_feishu_identity(FeishuBrand::Feishu, vec![a.clone(), b.clone()]),
+            None
+        );
+        assert_eq!(
+            select_feishu_identity(FeishuBrand::Lark, vec![a.clone()])
+                .and_then(|i| i.user_id),
+            Some("a".to_owned())
+        );
+        assert_eq!(select_feishu_identity(FeishuBrand::Rwork, Vec::new()), None);
+    }
+
+    #[test]
+    fn process_elevation_query_matches_current_process() {
+        let me = std::process::id();
+        unsafe {
+            assert_eq!(process_is_elevated(me), Some(is_elevated()));
+            // 无效 PID 无法打开进程令牌时不误报为普通权限。
+            assert_eq!(process_is_elevated(0), None);
         }
     }
 }

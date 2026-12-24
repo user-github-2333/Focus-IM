@@ -754,6 +754,8 @@ pub struct ItemView {
     pub badge_text: String,
     pub embedded: bool,
     pub failed: Option<&'static str>,
+    pub needs_elevation: bool,
+    pub account_failure: Option<&'static str>,
     pub unread: bool,
     pub count: u32,
 }
@@ -804,6 +806,13 @@ impl From<&Client> for ItemView {
             "独立窗口"
         };
         let tone_idx = c.tone.unwrap_or_else(|| c.number.saturating_sub(1)) % TONES.len();
+        let account_failure = if c.account.is_none()
+            && c.account_probes >= client::ACCOUNT_AUTO_PROBES
+        {
+            Some(c.account_failure.unwrap_or(client::ACCOUNT_FAIL_EXHAUSTED))
+        } else {
+            None
+        };
         Self {
             id: c.id,
             kind: c.kind,
@@ -818,6 +827,8 @@ impl From<&Client> for ItemView {
             badge_text,
             embedded: c.embedded.is_some(),
             failed: c.failed,
+            needs_elevation: c.needs_elevation,
+            account_failure,
             unread: c.unread(),
             count: c.unread_count(),
         }
@@ -2851,8 +2862,13 @@ impl Canvas {
             if let Some(item) = &v.active_item {
                 self.draw_platform_badge(cx - 22.0, cy - 96.0, 44.0, item.kind, item.label);
                 self.text(&item.name, [side_dip + 24.0, cy - 40.0, (gw - 48.0).max(0.0), 30.0], F_HERO, p.ink);
+                let account_msg = item
+                    .account_failure
+                    .map(|reason| format!("账号未识别：{reason}"));
                 if let Some(err) = item.failed {
                     self.text(err, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
+                } else if let Some(msg) = account_msg.as_deref() {
+                    self.text(msg, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
                 } else {
                     let msg = format!("{} 正在独立运行。接入后，可以在侧栏切换到这个窗口。", item.label);
                     self.text(&msg, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.minor);
@@ -2860,12 +2876,14 @@ impl Canvas {
                 if let Some(btn) = l.hero_primary {
                     let bg = if v.hover == Hit::HeroPrimary { p.indicator } else { p.accent };
                     self.fill(btn, 19.0, bg);
-                    self.text(
-                        if item.failed.is_some() { "重新接入" } else { "接入窗口" },
-                        btn,
-                        F_BTN,
-                        p.on_accent,
-                    );
+                    let label = if item.failed.is_some() && item.needs_elevation {
+                        "以管理员身份重启"
+                    } else if item.failed.is_some() {
+                        "重新接入"
+                    } else {
+                        "接入窗口"
+                    };
+                    self.text(label, btn, F_BTN, p.on_accent);
                     if v.keyboard_focus && v.focus == Hit::HeroPrimary {
                         self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 21.0, 2.0, p.focus);
                     }
@@ -2883,7 +2901,12 @@ impl Canvas {
                     if v.hover == Hit::HeroLink {
                         self.fill(btn, 15.0, p.hover);
                     }
-                    self.text("定位独立窗口", btn, F_BTN, p.accent);
+                    let link_label = if account_msg.is_some() {
+                        "重新识别账号"
+                    } else {
+                        "定位独立窗口"
+                    };
+                    self.text(link_label, btn, F_BTN, p.accent);
                     if v.keyboard_focus && v.focus == Hit::HeroLink {
                         self.stroke(btn, 15.0, 2.0, p.focus);
                     }
@@ -3324,6 +3347,7 @@ impl Canvas {
 
 pub enum PopoverRow {
     Header(&'static str),
+    Note(String),
     Identity {
         title: String,
         subtitle: String,
@@ -3349,6 +3373,7 @@ impl PopoverRow {
     fn height(&self) -> f32 {
         match self {
             Self::Header(_) => 26.0,
+            Self::Note(_) => 30.0,
             Self::Identity { .. } => 56.0,
             Self::Divider => 9.0,
             Self::Action { .. } | Self::UnreadAccount { .. } => 36.0,
@@ -3404,6 +3429,9 @@ unsafe fn paint_popover(w: HWND, dc: HDC, st: &mut PopoverState) {
         match row {
             PopoverRow::Header(title) => {
                 st.canvas.text(title, [12.0, y + 2.0, cw - 24.0, h - 2.0], F_SUB, p.minor);
+            }
+            PopoverRow::Note(text) => {
+                st.canvas.text(text, [12.0, y + 2.0, cw - 24.0, h - 4.0], F_SUB, p.danger);
             }
             PopoverRow::Identity { title, subtitle } => {
                 st.canvas.text(title, [12.0, y + 7.0, cw - 24.0, 22.0], F_ACC, p.ink);
@@ -5443,6 +5471,8 @@ fn dcomp_font_and_fallback_contracts() {
                 badge_text: "01".into(),
                 embedded: true,
                 failed: None,
+                needs_elevation: false,
+                account_failure: None,
                 unread: true,
                 count: 2,
             });
@@ -5535,6 +5565,8 @@ fn glass_surface_bg_and_dcomp_transparency_transitions() {
         badge_text: "01".into(),
         embedded,
         failed: None,
+        needs_elevation: false,
+        account_failure: None,
         unread: false,
         count: 0,
     };

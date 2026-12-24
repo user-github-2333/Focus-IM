@@ -250,6 +250,8 @@ impl ReattachTarget {
 pub struct StartupArgs {
     pub startup: bool,
     pub updated_from: Option<u32>,
+    // 以管理员身份重启时传入旧进程 PID，新进程等待旧进程释放窗口后再接管。
+    pub elevated_from: Option<u32>,
     pub reattach: Vec<ReattachTarget>,
 }
 
@@ -299,6 +301,13 @@ pub fn parse_startup_args<I: IntoIterator<Item = String>>(args: I) -> StartupArg
                 if let Some(val) = iter.next() {
                     if let Ok(pid) = val.parse::<u32>() {
                         out.updated_from = Some(pid);
+                    }
+                }
+            }
+            "--elevated-from" => {
+                if let Some(val) = iter.next() {
+                    if let Ok(pid) = val.parse::<u32>() {
+                        out.elevated_from = Some(pid);
                     }
                 }
             }
@@ -1452,6 +1461,18 @@ mod tests {
         assert!(!parsed.reattach[0].matches(1001, 42, 11111));
         assert!(!parsed.reattach[0].matches(1001, 43, 99999));
         assert!(!parsed.reattach[0].matches(1002, 42, 99999));
+
+        let elevated = parse_startup_args(vec![
+            "FocusWindow.exe".into(),
+            "--elevated-from".into(),
+            "4321".into(),
+            "--reattach".into(),
+            format_reattach_arg(&targets),
+        ]);
+        assert_eq!(elevated.elevated_from, Some(4321));
+        assert_eq!(elevated.updated_from, None);
+        assert!(!elevated.startup);
+        assert_eq!(elevated.reattach, targets);
     }
 
     #[test]

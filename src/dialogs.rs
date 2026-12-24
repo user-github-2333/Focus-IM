@@ -15,6 +15,9 @@ pub struct ManageRow {
     pub pid: u32,
     pub embedded: bool,
     pub failed: Option<&'static str>,
+    pub needs_elevation: bool,
+    pub account_failure: Option<&'static str>,
+    pub account_retryable: bool,
 }
 
 #[derive(Clone)]
@@ -28,6 +31,7 @@ pub struct SettingsSnap {
     pub current_version: String,
     pub update: updater::UpdateView,
     pub status: Option<String>,
+    pub needs_elevation: bool,
 }
 
 pub enum SettingsAction {
@@ -44,6 +48,7 @@ pub enum SettingsAction {
     OpenManage,
     OpenShortcuts,
     OpenScenarios,
+    ElevateRestart,
     RequestExit,
     RequestExitCloseClients,
 }
@@ -56,6 +61,7 @@ pub enum ManageAction {
     Detach(u64),
     Locate(u64),
     AttachAll(Vec<u64>),
+    RetryAccount(Vec<u64>),
 }
 
 pub enum AddAction {
@@ -355,8 +361,10 @@ unsafe fn draw_switch(c: &Canvas, x: f32, y: f32, on: bool, p: ui::Palette) {
 // 10=system, 11=light, 12=dark,
 // 20=toggle sidebar, 21=toggle autostart, 22=toggle auto_attach, 23=toggle auto_check_update,
 // 30=manage windows, 31=shortcuts, 32=scenarios,
+// 33=restart as administrator (only when a window needs elevation),
 // 40=check update, 41=start/retry download, 42=cancel download, 43=open release page
-fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
+fn settings_hit(snap: &SettingsSnap, dx: f32, dy: f32) -> i32 {
+    let update = &snap.update;
     if (380.0..=412.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
         return 1;
     }
@@ -436,6 +444,11 @@ fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
         }
         if (324.0..=408.0).contains(&dx) {
             return 2;
+        }
+    }
+    if snap.needs_elevation && snap.status.is_none() && (532.0..=558.0).contains(&dy) {
+        if (20.0..=412.0).contains(&dx) {
+            return 33;
         }
     }
     0
@@ -650,6 +663,16 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
 
     if let Some(msg) = &st.snap.status {
         st.canvas.text(msg, [24.0, 534.0, cw - 48.0, 20.0], F_SUB, p.danger);
+    } else if st.snap.needs_elevation {
+        if st.hover == 33 {
+            st.canvas.fill([18.0, 532.0, cw - 36.0, 26.0], 12.0, p.hover);
+        }
+        st.canvas.text(
+            "有窗口需要管理员权限，点此以管理员身份重启。",
+            [24.0, 534.0, cw - 48.0, 20.0],
+            F_SUB,
+            p.danger,
+        );
     } else {
         st.canvas.text(
             "配置保存于程序同目录 FocusWindow.json，不含聊天内容。",
@@ -720,7 +743,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             ScreenToClient(w, &mut pt);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let (dx, dy) = (pt.x as f32 * 96.0 / dpi, pt.y as f32 * 96.0 / dpi);
-            if dy < 54.0 && settings_hit(&st.snap.update, dx, dy) == 0 {
+            if dy < 54.0 && settings_hit(&st.snap, dx, dy) == 0 {
                 return HTCAPTION as isize;
             }
             return HTCLIENT as isize;
@@ -728,7 +751,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
         WM_MOUSEMOVE => {
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = settings_hit(
-                &st.snap.update,
+                &st.snap,
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
                 ((lp >> 16) as i16 as f32) * 96.0 / dpi,
             );
@@ -741,7 +764,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
         WM_LBUTTONUP => {
             let dpi = GetDpiForWindow(w).max(96) as f32;
             match settings_hit(
-                &st.snap.update,
+                &st.snap,
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
                 ((lp >> 16) as i16 as f32) * 96.0 / dpi,
             ) {
@@ -823,6 +846,11 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                 43 => {
                     st.snap = (st.on_action)(w, SettingsAction::OpenReleasePage);
                     InvalidateRect(w, null(), 0);
+                }
+                33 => {
+                    st.next = Some(SettingsAction::ElevateRestart);
+                    st.done = true;
+                    PostMessageW(w, WM_NULL, 0, 0);
                 }
                 _ => {}
             }
@@ -1475,7 +1503,8 @@ fn manage_height_dip(qq_classic_count: usize) -> i32 {
 }
 
 // hit codes:
-// 1=close, 2=refresh, 3=add, 4=back settings, 5=primary (attach all / done)
+// 1=close, 2=refresh, 3=add, 4=back settings, 5=primary (attach all / done),
+// 6=retry unrecognized accounts
 // 100 + i*2 = row primary (detach/attach/retry), 100 + i*2 + 1 = row locate
 fn manage_hit(st: &ManageState<'_>, dx: f32, dy: f32) -> i32 {
     if (352.0..=384.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
@@ -1502,6 +1531,9 @@ fn manage_hit(st: &ManageState<'_>, dx: f32, dy: f32) -> i32 {
         }
         if (300.0..=376.0).contains(&dx) {
             return 3;
+        }
+        if (130.0..=290.0).contains(&dx) && st.rows.iter().any(|r| r.account_retryable) {
+            return 6;
         }
     }
     if (398.0 + extra..=436.0 + extra).contains(&dy) {
@@ -1534,7 +1566,33 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
         st.canvas.fill([352.0, 18.0, 32.0, 32.0], 16.0, p.hover);
     }
     st.canvas.text("×", [352.0, 17.0, 32.0, 32.0], F_BTN, p.minor);
-    st.canvas.text(&st.status, [24.0, 56.0, cw - 48.0, 22.0], F_SUB, p.minor);
+    let any_elevation = st
+        .rows
+        .iter()
+        .any(|r| r.failed.is_some() && r.needs_elevation);
+    let failed_accounts: Vec<&ManageRow> = st
+        .rows
+        .iter()
+        .filter(|r| !r.embedded && r.failed.is_none() && r.account_failure.is_some())
+        .collect();
+    let status_line = if any_elevation {
+        Some(("有窗口需要管理员权限，请返回设置以管理员身份重启".to_owned(), p.danger))
+    } else if let Some(first) = failed_accounts.first() {
+        let reason = first.account_failure.unwrap_or("");
+        let text = if failed_accounts.len() > 1 {
+            format!("有 {} 个账号未识别，例如：{reason}", failed_accounts.len())
+        } else {
+            format!("账号未识别：{reason}")
+        };
+        Some((text, p.danger))
+    } else {
+        None
+    };
+    if let Some((text, color)) = &status_line {
+        st.canvas.text(text, [24.0, 56.0, cw - 48.0, 22.0], F_SUB, *color);
+    } else {
+        st.canvas.text(&st.status, [24.0, 56.0, cw - 48.0, 22.0], F_SUB, p.minor);
+    }
 
     if st.rows.is_empty() {
         st.canvas.text(
@@ -1555,17 +1613,26 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
             st.canvas.text(&row.name, [62.0, y + 10.0, text_w, 22.0], F_ACC, p.ink);
             let state_str = if row.embedded {
                 "已接入"
+            } else if row.failed.is_some() && row.needs_elevation {
+                "需要管理员权限"
             } else if row.failed.is_some() {
                 "接入失败"
             } else {
                 "独立窗口"
             };
-            let sub = format!("{} · {state_str} · PID {}", row.label, row.pid);
+            let sub = if row.failed.is_some() && row.needs_elevation {
+                format!("需要管理员权限 · PID {}", row.pid)
+            } else if !row.embedded && row.failed.is_none() && row.account_failure.is_some() {
+                format!("账号未识别 · PID {}", row.pid)
+            } else {
+                format!("{} · {state_str} · PID {}", row.label, row.pid)
+            };
+            let sub_danger = row.failed.is_some() || row.account_failure.is_some();
             st.canvas.text(
                 &sub,
                 [62.0, y + 32.0, text_w, 18.0],
                 F_SUB,
-                if row.failed.is_some() { p.danger } else { p.minor },
+                if sub_danger { p.danger } else { p.minor },
             );
             let pri_hit = 100 + (i as i32) * 2;
             let loc_hit = pri_hit + 1;
@@ -1605,6 +1672,23 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
         st.canvas.fill([18.0, 348.0 + extra, 96.0, 30.0], 14.0, p.hover);
     }
     st.canvas.text("刷新列表", [24.0, 348.0 + extra, 84.0, 30.0], F_MENU, p.accent);
+    let retry_count = st.rows.iter().filter(|r| r.account_retryable).count();
+    if retry_count > 0 {
+        if st.hover == 6 {
+            st.canvas.fill([124.0, 348.0 + extra, 160.0, 30.0], 14.0, p.hover);
+        }
+        let retry_label = if retry_count > 1 {
+            format!("重新识别账号 ({retry_count})")
+        } else {
+            "重新识别账号".to_owned()
+        };
+        st.canvas.text(
+            &retry_label,
+            [130.0, 348.0 + extra, 150.0, 30.0],
+            F_MENU,
+            p.accent,
+        );
+    }
     if st.hover == 3 {
         st.canvas.fill([296.0, 348.0 + extra, 84.0, 30.0], 14.0, p.hover);
     }
@@ -1740,6 +1824,23 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
                         let (rows, status, qq_classic_count) =
                             (st.on_action)(ManageAction::AttachAll(ids));
                         st.busy = false;
+                        st.rows = rows;
+                        st.status = status;
+                        st.qq_classic_count = qq_classic_count;
+                        sync_dialog_size(w, 400, manage_height_dip(st.qq_classic_count));
+                        InvalidateRect(w, null(), 0);
+                    }
+                }
+                6 => {
+                    let ids: Vec<u64> = st
+                        .rows
+                        .iter()
+                        .filter(|r| r.account_retryable)
+                        .map(|r| r.id)
+                        .collect();
+                    if !ids.is_empty() {
+                        let (rows, status, qq_classic_count) =
+                            (st.on_action)(ManageAction::RetryAccount(ids));
                         st.rows = rows;
                         st.status = status;
                         st.qq_classic_count = qq_classic_count;
@@ -2632,17 +2733,33 @@ mod tests {
 
     #[test]
     fn settings_entry_and_exit_hit_regions_stay_distinct() {
-        let idle = updater::UpdateView::Idle;
+        let snap = SettingsSnap {
+            theme: desktop::SYSTEM,
+            dark: false,
+            collapsed: false,
+            autostart: false,
+            auto_attach: true,
+            auto_check_update: true,
+            current_version: String::new(),
+            update: updater::UpdateView::Idle,
+            status: None,
+            needs_elevation: false,
+        };
         // 原「退出应用」位置与「完成」位置保持不变，避免破坏既有用户习惯与测试坐标。
-        assert_eq!(settings_hit(&idle, 64.0, 583.0), 3);
-        assert_eq!(settings_hit(&idle, 360.0, 583.0), 2);
-        assert_eq!(settings_hit(&idle, 32.0, 514.0), 30);
-        assert_eq!(settings_hit(&idle, 180.0, 514.0), 31);
-        assert_eq!(settings_hit(&idle, 310.0, 514.0), 32);
+        assert_eq!(settings_hit(&snap, 64.0, 583.0), 3);
+        assert_eq!(settings_hit(&snap, 360.0, 583.0), 2);
+        assert_eq!(settings_hit(&snap, 32.0, 514.0), 30);
+        assert_eq!(settings_hit(&snap, 180.0, 514.0), 31);
+        assert_eq!(settings_hit(&snap, 310.0, 514.0), 32);
+        // 普通权限下状态行不可点；检测到需要提权时点击状态行执行提权重启。
+        assert_eq!(settings_hit(&snap, 200.0, 545.0), 0);
+        let mut need = snap.clone();
+        need.needs_elevation = true;
+        assert_eq!(settings_hit(&need, 200.0, 545.0), 33);
         // 独立的一键「关闭客户端并退出」入口不与其它按钮重叠。
-        assert_eq!(settings_hit(&idle, 200.0, 583.0), 4);
-        assert_eq!(settings_hit(&idle, 116.0, 583.0), 0);
-        assert_eq!(settings_hit(&idle, 312.0, 583.0), 0);
+        assert_eq!(settings_hit(&snap, 200.0, 583.0), 4);
+        assert_eq!(settings_hit(&snap, 116.0, 583.0), 0);
+        assert_eq!(settings_hit(&snap, 312.0, 583.0), 0);
         // 场景列表高度随条数变化，且默认 3 条场景在屏幕内。
         assert_eq!(scenario_list_height(3), 384);
         assert_eq!(scenario_list_height(0), 186);
