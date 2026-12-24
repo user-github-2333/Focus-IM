@@ -58,10 +58,11 @@ jobs:
                 echo "已自动合并上游，仅版本号冲突自动采用上游后重新递增。"
               else
                 git merge --abort || true
-                existing=$(gh issue list --state open --search "上游同步冲突 in:title" --json number --jq 'length' 2>/dev/null || echo 0)
+                existing=$(gh api "repos/${{ github.repository }}/issues?state=open&per_page=100" --jq '[.[] | select(.title | contains("上游同步冲突"))] | length' 2>/dev/null || echo 0)
                 if [ "$existing" = "0" ]; then
                   body=$(printf '自动同步 Oct1AtJoe/FocusWindow 的 main 时发生合并冲突，已中止本次构建与发布。\n\n运行记录：%s/%s/actions/runs/%s\n\n请在本地解决冲突并推送 main 后，手动触发本工作流。' "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}")
-                  gh issue create --title "上游同步冲突：需要人工处理" --body "$body" \
+                  gh api --method POST "repos/${{ github.repository }}/issues" \
+                    -f title="上游同步冲突：需要人工处理" -f body="$body" >/dev/null \
                     || echo "::warning::无法创建提醒 Issue（仓库可能未启用 Issues 权限或功能），请查看本次运行日志。"
                 fi
                 echo "should_release=false" >> "$GITHUB_OUTPUT"
@@ -159,9 +160,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          existing=$(gh issue list --state open --search "自动同步构建失败 in:title" --json number --jq 'length' 2>/dev/null || echo 0)
+          existing=$(gh api "repos/${{ github.repository }}/issues?state=open&per_page=100" --jq '[.[] | select(.title | contains("自动同步构建失败"))] | length' 2>/dev/null || echo 0)
           if [ "$existing" = "0" ]; then
             body=$(printf '自动同步上游或构建发布流程失败，本次流程未完成，请查看运行日志。\n\n运行记录：%s/%s/actions/runs/%s\n\n修复后可在 Actions 页面手动触发本工作流。' "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}")
-            gh issue create --title "自动同步构建失败：需要人工处理" --body "$body" \
+            gh api --method POST "repos/${{ github.repository }}/issues" \
+              -f title="自动同步构建失败：需要人工处理" -f body="$body" >/dev/null \
               || echo "::warning::无法创建提醒 Issue（仓库可能未启用 Issues 权限或功能），请查看本次运行日志。"
           fi
