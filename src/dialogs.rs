@@ -1357,6 +1357,7 @@ impl AddState<'_> {
 const ADD_TIP_Y: f32 = 206.0;
 const ADD_TIP_H: f32 = 28.0;
 const ADD_BANNER_H: f32 = 52.0;
+const ADD_TRAY_HINT: &str = "收起到系统托盘的微信/QQ 无法识别，请先打开主窗口";
 
 fn add_banner_h(qq_classic_count: usize) -> f32 {
     if qq_classic_count > 0 {
@@ -1370,8 +1371,12 @@ fn add_section_y(qq_classic_count: usize) -> f32 {
     ADD_TIP_Y + add_banner_h(qq_classic_count) + 12.0
 }
 
+fn add_tray_hint_y(qq_classic_count: usize) -> f32 {
+    add_section_y(qq_classic_count) + 22.0
+}
+
 fn add_list_y(qq_classic_count: usize) -> f32 {
-    add_section_y(qq_classic_count) + 26.0
+    add_tray_hint_y(qq_classic_count) + 24.0
 }
 
 fn add_status_y(qq_classic_count: usize) -> f32 {
@@ -1406,7 +1411,7 @@ fn add_refresh_feedback(
     } else if candidates > 0 {
         (format!("{prefix}，发现 {candidates} 个待接入窗口"), false)
     } else {
-        (format!("{prefix}，暂未发现可接入窗口"), false)
+        (format!("{prefix}，暂未发现窗口（请确认未隐藏到托盘）"), false)
     }
 }
 
@@ -1492,11 +1497,19 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
     }
 
     let section_y = add_section_y(st.qq_classic_count);
+    let tray_hint_y = add_tray_hint_y(st.qq_classic_count);
     let list_y = add_list_y(st.qq_classic_count);
     let status_y = add_status_y(st.qq_classic_count);
     let footer_y = add_footer_y(st.qq_classic_count);
 
     st.canvas.text("已发现的独立窗口", [24.0, section_y, 240.0, 20.0], F_MENU, p.ink);
+    let tray_hint_fg = if p.high_contrast { p.ink } else { p.minor };
+    st.canvas.text(
+        ADD_TRAY_HINT,
+        [24.0, tray_hint_y, cw - 48.0, 18.0],
+        F_SUB,
+        tray_hint_fg,
+    );
     if st.candidates.is_empty() {
         st.canvas.text(
             "暂无待接入窗口，登录后点下方「刷新发现」。",
@@ -1982,11 +1995,14 @@ mod tests {
 
     #[test]
     fn add_dialog_layout_and_hit_coordinates() {
-        assert_eq!(add_height_dip(0), 516);
-        assert_eq!(add_height_dip(1), 540);
-        assert_eq!(add_height_dip(3), 540);
-        assert_eq!(add_footer_y(0), 458.0);
-        assert_eq!(add_footer_y(1), 482.0);
+        assert_eq!(add_height_dip(0), 536);
+        assert_eq!(add_height_dip(1), 560);
+        assert_eq!(add_height_dip(3), 560);
+        assert_eq!(add_footer_y(0), 478.0);
+        assert_eq!(add_footer_y(1), 502.0);
+        assert!(add_tray_hint_y(0) >= add_section_y(0) + 20.0);
+        assert!(add_list_y(0) >= add_tray_hint_y(0) + 18.0);
+        assert_eq!(add_tray_hint_y(1) - add_tray_hint_y(0), 24.0);
 
         // 公共上部按钮
         assert_eq!(add_hit_raw(0, 0, 368.0, 34.0), 1);
@@ -2000,7 +2016,8 @@ mod tests {
         assert_eq!(add_hit_raw(3, 0, 340.0, y0 + 52.0 * 2.0 + 20.0), 104);
         assert_eq!(add_hit_raw(3, 0, 60.0, add_footer_y(0) + 18.0), 4);
         assert_eq!(add_hit_raw(3, 0, 330.0, add_footer_y(0) + 18.0), 5);
-        // 状态行区域不误触底栏按钮
+        // 常驻托盘提示行与状态行区域不误触按钮
+        assert_eq!(add_hit_raw(3, 0, 60.0, add_tray_hint_y(0) + 9.0), 0);
         assert_eq!(add_hit_raw(3, 0, 60.0, add_status_y(0) + 10.0), 0);
 
         // qq_classic_count > 0：横幅展开后下移 24 DIP，旧底栏坐标不再命中
@@ -2010,6 +2027,7 @@ mod tests {
         assert_eq!(add_hit_raw(2, 1, 270.0, y1 + 52.0 + 20.0), 103);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(1) + 18.0), 4);
         assert_eq!(add_hit_raw(2, 1, 330.0, add_footer_y(1) + 18.0), 5);
+        assert_eq!(add_hit_raw(2, 1, 60.0, add_tray_hint_y(1) + 9.0), 0);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(0) + 10.0), 0);
     }
 
@@ -2018,6 +2036,8 @@ mod tests {
         let (none1, warn0) = add_refresh_feedback(0, 0, 1);
         let (none2, _) = add_refresh_feedback(0, 0, 2);
         assert!(!warn0);
+        assert_eq!(none1, "已刷新，暂未发现窗口（请确认未隐藏到托盘）");
+        assert!(none2.contains("托盘"));
         assert_ne!(none1, none2, "repeated refresh must visibly update feedback");
 
         let (found1, warn_found) = add_refresh_feedback(3, 0, 1);
@@ -2035,6 +2055,7 @@ mod tests {
         unsafe {
             let canvas = Canvas::new().expect("Canvas::new");
             let cases = [
+                ADD_TRAY_HINT.to_owned(),
                 add_refresh_feedback(0, 0, 1).0,
                 add_refresh_feedback(0, 0, 99).0,
                 add_refresh_feedback(99, 0, 99).0,
@@ -2048,6 +2069,7 @@ mod tests {
             // 400 DIP 弹窗内左右各 24 DIP 边距 -> 文本区宽 352 DIP
             for text in cases {
                 let w = canvas.measure_text(&text, F_SUB);
+                println!("dialog F_SUB width: {w:.2} / 352.0 DIP | {text}");
                 assert!(
                     w <= 352.0,
                     "dialog status text too wide for 400 DIP dialog ({w} > 352): {text}"

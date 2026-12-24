@@ -8745,9 +8745,9 @@ fn qq_classic_mode_ignored_and_guides_user() {
         });
         let ar = rect(add_dlg);
         assert_eq!(ar.right - ar.left, px(400));
-        assert_eq!(ar.bottom - ar.top, px(540));
+        assert_eq!(ar.bottom - ar.top, px(560));
         // 点击「刷新发现」即时反馈（经典模式检出态）
-        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(500)));
+        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(520)));
         frame(add_dlg, "qq_classic_add_empty_light");
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog closed", || IsWindow(add_dlg) == 0);
@@ -8764,8 +8764,8 @@ fn qq_classic_mode_ignored_and_guides_user() {
             add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
-        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
-        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(500)));
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(560));
+        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(520)));
         assert_eq!(send(host, QUERY_STATE, 9, 0), 1);
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog closed after hidden check", || IsWindow(add_dlg) == 0);
@@ -8809,7 +8809,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
             add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
-        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(560));
         frame(add_dlg, "qq_classic_add_3rows_dark");
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog dark closed", || IsWindow(add_dlg) == 0);
@@ -8832,18 +8832,18 @@ fn qq_classic_mode_ignored_and_guides_user() {
             add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
-        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(560));
         frame(add_dlg, "qq_classic_add_3rows_light");
 
-        // 5) 打开弹窗期间退出经典模式 QQ：自动刷新后横幅切回轻量常驻行且弹窗高度收缩回 516 DIP
+        // 5) 打开弹窗期间退出经典模式 QQ：自动刷新后横幅切回轻量常驻行且弹窗高度收缩回 536 DIP
         drop(qq_proc);
         wait_for("classic QQ gone and add dialog resized back", || {
             send(host, QUERY_STATE, 9, 0) == 0
-                && rect(add_dlg).bottom - rect(add_dlg).top == px(516)
+                && rect(add_dlg).bottom - rect(add_dlg).top == px(536)
         });
-        // 无经典模式下点击「刷新发现」更新状态反馈并保持 516 DIP 高度
-        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(476)));
-        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(516));
+        // 无经典模式下点击「刷新发现」更新状态反馈并保持 536 DIP 高度
+        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(496)));
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(536));
         frame(add_dlg, "qq_classic_add_refreshed_no_classic_light");
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog closed after shrink", || IsWindow(add_dlg) == 0);
