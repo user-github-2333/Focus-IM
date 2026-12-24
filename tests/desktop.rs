@@ -4915,9 +4915,10 @@ fn startup_auto_attach_policy_and_boundaries() {
             GetParent(wx1).is_null(),
             "manually detached wx1 must not be re-attached by periodic scan"
         );
-        assert!(
-            GetParent(wx2).is_null(),
-            "newly opened wx2 must stay independent after startup"
+        assert_eq!(
+            GetAncestor(wx2, GA_ROOT),
+            host,
+            "newly opened wx2 must be auto-attached while auto-attach is enabled"
         );
         assert_eq!(
             GetAncestor(q, GA_ROOT),

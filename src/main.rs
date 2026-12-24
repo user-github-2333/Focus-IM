@@ -301,6 +301,7 @@ struct App {
     tray_flash: notify::TrayFlash,
     startup: bool,
     startup_auto_attach: bool,
+    auto_dock_primed: bool,
     shell: u32,
     taskbar: u32,
     taskbar_btn: u32,
@@ -402,6 +403,7 @@ impl App {
             tray_flash,
             startup: startup_args.startup,
             startup_auto_attach,
+            auto_dock_primed: false,
             shell: {
                 let s = RegisterWindowMessageW(w!("SHELLHOOK"));
                 SHELL_MSG.store(s, Ordering::Relaxed);
@@ -1955,6 +1957,9 @@ impl App {
         });
         let reattach = std::mem::take(&mut self.pending_reattach);
         let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
+        // 首次扫描只处理启动策略（首启统一接入 / --startup 接入 / 更新后精确恢复），
+        // 之后新发现（例如新登录、重新拉起）的客户端按「自动收入新客户端」设置决定是否自动接入。
+        let runtime_auto_attach = self.auto_dock_primed && self.settings.auto_attach_enabled();
         let mut changed = self.clients.len() != n;
         let mut added = 0usize;
         for mut c in client::discover() {
@@ -1967,13 +1972,14 @@ impl App {
             let exact_reattach = reattach
                 .iter()
                 .any(|t| t.matches(c.hwnd as usize, c.pid, c.start_time));
-            if exact_reattach || startup_auto_attach {
+            if exact_reattach || startup_auto_attach || runtime_auto_attach {
                 let _ = c.attach(self.host);
             }
             self.clients.push(c);
             changed = true;
             added += 1;
         }
+        self.auto_dock_primed = true;
         let qq_classic_count = client::discover_qq_classic_count(&self.embedded_qq_pids());
         let classic_changed = qq_classic_count != self.qq_classic_count;
         self.qq_classic_count = qq_classic_count;

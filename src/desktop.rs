@@ -500,6 +500,29 @@ fn startup_command() -> io::Result<String> {
         std::env::current_exe()?.display()
     ))
 }
+// 从注册表启动命令中提取可执行文件路径（兼容带引号与不带引号的写法）。
+fn startup_command_path(command: &str) -> Option<&str> {
+    let s = command.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        rest.find('"').map(|end| &rest[..end])
+    } else {
+        s.split_whitespace().next()
+    }
+}
+fn startup_command_target_exists(command: &str) -> bool {
+    startup_command_path(command).is_some_and(|p| Path::new(p).exists())
+}
+unsafe fn write_startup_command(command: &str) -> u32 {
+    let data = wide(command);
+    RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        RUN,
+        APP,
+        REG_SZ,
+        data.as_ptr().cast(),
+        (data.len() * 2) as u32,
+    )
+}
 pub unsafe fn autostart() -> bool {
     string_value(HKEY_CURRENT_USER, RUN, APP).is_some_and(|v| Some(v) == startup_command().ok())
 }
@@ -507,23 +530,16 @@ pub unsafe fn toggle_startup() -> io::Result<()> {
     let command = startup_command()?;
     let result = match string_value(HKEY_CURRENT_USER, RUN, APP) {
         Some(s) if s == command => RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, APP),
+        // 旧版程序被移动/删除后遗留的失效路径启动项：允许直接替换为当前路径，避免永久卡在报错。
+        // 若原路径仍存在（确为另一个 Focus Window 副本），仍拒绝覆盖，避免两个版本争夺自启。
+        Some(s) if !startup_command_target_exists(&s) => write_startup_command(&command),
         Some(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "已有其他路径的同名启动项，请先在原程序关闭自启。",
             ))
         }
-        None => {
-            let data = wide(&command);
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN,
-                APP,
-                REG_SZ,
-                data.as_ptr().cast(),
-                (data.len() * 2) as u32,
-            )
-        }
+        None => write_startup_command(&command),
     };
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result as i32));
@@ -1714,6 +1730,24 @@ fn glass_host_enable_and_fallback_contracts() {
         }
         DestroyWindow(tmp);
     }
+}
+
+#[test]
+fn startup_command_path_parsing_contract() {
+    assert_eq!(
+        startup_command_path("\"C:\\Apps\\FocusWindow.exe\" --startup"),
+        Some("C:\\Apps\\FocusWindow.exe")
+    );
+    assert_eq!(startup_command_path("FocusWindow.exe --startup"), Some("FocusWindow.exe"));
+    assert_eq!(startup_command_path(""), None);
+    assert_eq!(startup_command_path("\"C:\\unterminated"), None);
+    assert!(!startup_command_target_exists(
+        "\"C:\\definitely-missing-focus-window\\FocusWindow.exe\" --startup"
+    ));
+    assert!(startup_command_target_exists(&format!(
+        "\"{}\" --startup",
+        std::env::current_exe().unwrap().display()
+    )));
 }
 
 #[test]
