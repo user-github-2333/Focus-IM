@@ -1,0 +1,42 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build & Package Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Rust version
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Compile tests (no run)
+        run: cargo test --release --locked --no-run
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Stage portable EXE
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -LiteralPath target\release\FocusWindow.exe -Destination dist\FocusWindow.exe
+          Get-Item dist\FocusWindow.exe | Select-Object Name, Length
+          Get-FileHash dist\FocusWindow.exe -Algorithm SHA256 | Format-List
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FocusWindow-windows-x64
+          path: dist/FocusWindow.exe
+          if-no-files-found: error
