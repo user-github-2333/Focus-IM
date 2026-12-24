@@ -583,8 +583,76 @@ pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
     (Sender { shared }, out_rx)
 }
 
-// 查找微信 4.x 内部的实际渲染子窗口（MMUIRenderSubWindow / MMUIRenderSubWindowHW）及其相对主窗口客户区的偏移。
-pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> {
+fn is_hw_render_class(name: &str) -> bool {
+    name.starts_with("MMUIRenderSubWindow") && name != "MMUIRenderSubWindow"
+}
+
+fn badge_roi(kind: Kind, dpi: i32) -> (i32, i32, i32, i32) {
+    let px = |n: i32| (n * dpi + 48) / 96;
+    match kind {
+        // 保持 top=56 兼容微信 4.0/4.1，下沿扩至 132 覆盖 4.2 聊天红点并距通讯录红点(142)留 10 DIP 隔离。
+        Kind::WeChat => (px(20), px(56), px(76), px(132)),
+        // QQ NT 96 DPI 的消息角标中心约 (42, 55)，位于微信采样范围上方。
+        Kind::Qq => (px(20), px(40), px(64), px(74)),
+    }
+}
+
+fn sample_wechat(
+    has_sub: bool,
+    is_hw_sub: bool,
+    allow_full: bool,
+    mut cap_sub: impl FnMut() -> Option<Badge>,
+    mut cap_main: impl FnMut() -> Option<Badge>,
+    mut cap_composed: impl FnMut() -> Option<Badge>,
+) -> Option<Badge> {
+    let mut cap_client = || {
+        if has_sub {
+            cap_sub().or_else(&mut cap_main)
+        } else {
+            cap_main()
+        }
+    };
+    if is_hw_sub && allow_full {
+        return cap_composed().or_else(cap_client);
+    }
+    match cap_client() {
+        Some(b @ (Badge::Dot | Badge::Count(_))) => Some(b),
+        Some(Badge::None) if allow_full => match cap_composed() {
+            Some(b @ (Badge::Dot | Badge::Count(_))) => Some(b),
+            _ => Some(Badge::None),
+        },
+        Some(Badge::None) => Some(Badge::None),
+        None if allow_full => cap_composed(),
+        None => None,
+    }
+}
+
+fn find_wechat_badge_row_with(
+    has_sub: bool,
+    is_hw_sub: bool,
+    mut grab_sub: impl FnMut() -> Option<Vec<u32>>,
+    mut grab_main: impl FnMut() -> Option<Vec<u32>>,
+    mut grab_composed: impl FnMut() -> Option<Vec<u32>>,
+    mut find_in_strip: impl FnMut(&[u32]) -> Option<usize>,
+) -> Option<usize> {
+    let mut grab_client = || {
+        if has_sub {
+            grab_sub().or_else(&mut grab_main)
+        } else {
+            grab_main()
+        }
+    };
+    if is_hw_sub {
+        return grab_composed()
+            .or_else(grab_client)
+            .and_then(|s| find_in_strip(&s));
+    }
+    grab_client()
+        .and_then(|s| find_in_strip(&s))
+        .or_else(|| grab_composed().and_then(|s| find_in_strip(&s)))
+}
+
+unsafe fn find_render_subwindow_info(w: HWND) -> Option<(HWND, i32, i32, bool)> {
     unsafe extern "system" fn visit(child: HWND, data: LPARAM) -> i32 {
         let mut cls = [0u16; 64];
         let len = GetClassNameW(child, cls.as_mut_ptr(), cls.len() as i32);
@@ -594,32 +662,33 @@ pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> 
         }
         let mut r = RECT::default();
         if GetClientRect(child, &mut r) != 0 && r.right >= 100 && r.bottom >= 100 {
-            *(data as *mut HWND) = child;
+            *(data as *mut (HWND, bool)) = (child, is_hw_render_class(&name));
             return 0;
         }
         1
     }
-    let mut sub: HWND = null_mut();
-    EnumChildWindows(w, Some(visit), &mut sub as *mut HWND as _);
+    let mut found: (HWND, bool) = (null_mut(), false);
+    EnumChildWindows(w, Some(visit), &mut found as *mut (HWND, bool) as _);
+    let (sub, is_hw) = found;
     if sub.is_null() {
         return None;
     }
     let (mut p_main, mut p_sub) = (POINT::default(), POINT::default());
     if ClientToScreen(w, &mut p_main) == 0 || ClientToScreen(sub, &mut p_sub) == 0 {
-        return Some((sub, 0, 0));
+        return Some((sub, 0, 0, is_hw));
     }
-    Some((sub, p_sub.x - p_main.x, p_sub.y - p_main.y))
+    Some((sub, p_sub.x - p_main.x, p_sub.y - p_main.y, is_hw))
+}
+
+// 查找微信 4.x 内部的实际渲染子窗口（MMUIRenderSubWindow / MMUIRenderSubWindowHW）及其相对主窗口客户区的偏移。
+pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> {
+    find_render_subwindow_info(w).map(|(sub, ox, oy, _)| (sub, ox, oy))
 }
 
 // 按客户区坐标裁剪并只读取左上角消息图标的角标区，不使用桌面 DC、不落盘。
 unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -> Option<Badge> {
     let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
-    let px = |n: i32| (n * dpi + 48) / 96;
-    let (left, top, width, height) = match kind {
-        Kind::WeChat => (px(20), px(56), px(76), px(124)),
-        // QQ NT 96 DPI 的消息角标中心约 (42, 55)，位于微信采样范围上方。
-        Kind::Qq => (px(20), px(40), px(64), px(74)),
-    };
+    let (left, top, width, height) = badge_roi(kind, dpi);
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
         return None;
@@ -676,10 +745,17 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     let result = match kind {
         Kind::Qq if allow_full => composed(),
         Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
-        Kind::WeChat => find_render_subwindow(w)
-            .and_then(|(sub, ox, oy)| capture(sub, PW_CLIENTONLY, ox, oy))
-            .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
-            .or_else(|| if allow_full { composed() } else { None }),
+        Kind::WeChat => {
+            let sub = find_render_subwindow_info(w);
+            sample_wechat(
+                sub.is_some(),
+                sub.is_some_and(|(_, _, _, is_hw)| is_hw),
+                allow_full,
+                || sub.and_then(|(s, ox, oy, _)| capture(s, PW_CLIENTONLY, ox, oy)),
+                || capture(w, PW_CLIENTONLY, 0, 0),
+                composed,
+            )
+        }
     };
     DeleteDC(dc);
     result
@@ -852,21 +928,27 @@ pub(crate) unsafe fn find_wechat_badge_row(
         DeleteObject(bmp);
         out
     };
-    let strip = find_render_subwindow(w)
-        .and_then(|(sub, ox, oy)| grab(sub, PW_CLIENTONLY, ox, oy))
-        .or_else(|| grab(w, PW_CLIENTONLY, 0, 0))
-        .or_else(|| grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0));
+    let sub = find_render_subwindow_info(w);
+    let result = find_wechat_badge_row_with(
+        sub.is_some(),
+        sub.is_some_and(|(_, _, _, is_hw)| is_hw),
+        || sub.and_then(|(s, ox, oy, _)| grab(s, PW_CLIENTONLY, ox, oy)),
+        || grab(w, PW_CLIENTONLY, 0, 0),
+        || grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0),
+        |strip| {
+            find_badge_row_in_strip(
+                strip,
+                (max_r - min_l) as usize,
+                (max_b - min_t) as usize,
+                (min_l, min_t),
+                &boxes,
+                dpi as usize,
+                templates,
+            )
+        },
+    );
     DeleteDC(dc);
-    let strip = strip?;
-    find_badge_row_in_strip(
-        &strip,
-        (max_r - min_l) as usize,
-        (max_b - min_t) as usize,
-        (min_l, min_t),
-        &boxes,
-        dpi as usize,
-        templates,
-    )
+    result
 }
 
 fn is_badge_red(p: u32) -> bool {
@@ -999,41 +1081,100 @@ fn recognize_count(
         .map(|n| n.min(100))
 }
 
-// 判定小块饱和红色并识别其中的数字角标。空白帧不能用作消息已读的依据。
+// 按红色连通域判定角标并识别数字，防止头像红像素与聊天角标合并误杀；空白帧不能作为已读依据。
 fn detect(pixels: &[u32], width: usize, dpi: usize, templates: &Templates) -> Option<Badge> {
-    let mut red = 0;
-    let (mut x0, mut x1, mut y0, mut y1) = (width, 0, usize::MAX, 0);
+    if width == 0 || pixels.len() < width {
+        return None;
+    }
+    let height = pixels.len() / width;
+    let total = width * height;
+    let mut total_red = 0usize;
     let mut contrast = false;
-    for (i, &p) in pixels.iter().enumerate() {
-        contrast |= (pixels[0] & 0xffffff) != (p & 0xffffff);
+    let first = pixels[0] & 0xffffff;
+    for &p in &pixels[..total] {
+        contrast |= (p & 0xffffff) != first;
         if is_badge_red(p) {
-            let (x, y) = (i % width, i / width);
-            x0 = x0.min(x);
-            x1 = x1.max(x);
-            y0 = y0.min(y);
-            y1 = y1.max(y);
-            red += 1;
+            total_red += 1;
         }
     }
     if !contrast {
         return None;
     }
-    if red == 0 {
+    if total_red == 0 {
         return Some(Badge::None);
     }
-    let (dx, dy) = (x1 - x0 + 1, y1 - y0 + 1);
-    let valid_shape = (4 * dpi..=40 * dpi).contains(&(dx * 96))
-        && (4 * dpi..=24 * dpi).contains(&(dy * 96))
-        && red * 100 >= dx * dy * 25
-        && dx * 2 >= dy
-        && dx <= dy * 4;
-    if !valid_shape {
+    let max_badge_area = ((40 * dpi) / 96).max(1) * ((24 * dpi) / 96).max(1);
+    if total_red * 2 > total && total_red > max_badge_area {
         return Some(Badge::None);
     }
-    if let Some(n) = recognize_count(pixels, width, (x0, x1, y0, y1), templates) {
+
+    let mut visited = vec![false; total];
+    let mut queue = Vec::with_capacity(64);
+    let target_y = (height * 55) / 100;
+    let mut best_count: Option<((usize, usize), u32)> = None;
+    let mut best_dot: Option<(usize, usize)> = None;
+
+    for start in 0..total {
+        if visited[start] || !is_badge_red(pixels[start]) {
+            continue;
+        }
+        visited[start] = true;
+        queue.clear();
+        queue.push(start);
+        let (mut x0, mut x1, mut y0, mut y1) = (width, 0usize, height, 0usize);
+        let mut comp_red = 0usize;
+        let mut head = 0usize;
+        while head < queue.len() {
+            let idx = queue[head];
+            head += 1;
+            let (x, y) = (idx % width, idx / width);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+            comp_red += 1;
+            // 允许 1px 抗锯齿/笔画间隙（切比雪夫距离 <= 2），绝不跨越头像与聊天角标间 15+px 间隙。
+            let nx0 = x.saturating_sub(2);
+            let nx1 = (x + 2).min(width - 1);
+            let ny0 = y.saturating_sub(2);
+            let ny1 = (y + 2).min(height - 1);
+            for ny in ny0..=ny1 {
+                let row = ny * width;
+                for nx in nx0..=nx1 {
+                    let nidx = row + nx;
+                    if !visited[nidx] && is_badge_red(pixels[nidx]) {
+                        visited[nidx] = true;
+                        queue.push(nidx);
+                    }
+                }
+            }
+        }
+        let (dx, dy) = (x1 - x0 + 1, y1 - y0 + 1);
+        let valid_shape = (4 * dpi..=40 * dpi).contains(&(dx * 96))
+            && (4 * dpi..=24 * dpi).contains(&(dy * 96))
+            && comp_red * 100 >= dx * dy * 25
+            && dx * 2 >= dy
+            && dx <= dy * 4;
+        if !valid_shape {
+            continue;
+        }
+        let cy = (y0 + y1) / 2;
+        let rank = (cy.abs_diff(target_y), dx * dy);
+        if let Some(n) = recognize_count(pixels, width, (x0, x1, y0, y1), templates) {
+            if best_count.is_none_or(|(r, _)| rank < r) {
+                best_count = Some((rank, n));
+            }
+        } else if best_dot.is_none_or(|r| rank < r) {
+            best_dot = Some(rank);
+        }
+    }
+
+    if let Some((_, n)) = best_count {
         Some(Badge::Count(n))
-    } else {
+    } else if best_dot.is_some() {
         Some(Badge::Dot)
+    } else {
+        Some(Badge::None)
     }
 }
 
@@ -1044,12 +1185,230 @@ fn dot_empty_and_blank_frames() {
     assert_eq!(detect(&b, 56, 96, &templates), None);
     b[10] = 0xffffff;
     assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::None));
+    // 仅有孤立红噪点不得误报为红点。
+    b[3700] = 0xfa5151;
+    assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::None));
+    // 合法红点与远处孤立噪点共存时，连通域分离不再误杀红点。
     for y in 16..24 {
         b[y * 56 + 12..y * 56 + 20].fill(0xfa5151);
     }
     assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::Dot));
-    b[3700] = 0xfa5151;
-    assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::None));
+    // 超出角标尺寸上限的大红块不得误报。
+    let mut big = vec![0x202024; 56 * 76];
+    big[0] = 0x2a2a2c;
+    for y in 10..40 {
+        big[y * 56 + 4..y * 56 + 50].fill(0xfa5151);
+    }
+    assert_eq!(detect(&big, 56, 96, &templates), Some(Badge::None));
+}
+
+#[test]
+fn sample_wechat_strategy_handles_hw_stale_and_soft_recheck() {
+    assert!(is_hw_render_class("MMUIRenderSubWindowHW"));
+    assert!(is_hw_render_class("MMUIRenderSubWindowGPU"));
+    assert!(!is_hw_render_class("MMUIRenderSubWindow"));
+    assert!(!is_hw_render_class("Chrome_WidgetWin_1"));
+
+    // 1) 硬渲染子窗 + allow_full=true：直接优先 composed()，不被 PW_CLIENTONLY 陈旧 Badge::None 短路。
+    let (mut sub_calls, mut main_calls, mut comp_calls) = (0, 0, 0);
+    let got = sample_wechat(
+        true,
+        true,
+        true,
+        || {
+            sub_calls += 1;
+            Some(Badge::None)
+        },
+        || {
+            main_calls += 1;
+            Some(Badge::None)
+        },
+        || {
+            comp_calls += 1;
+            Some(Badge::Count(8))
+        },
+    );
+    assert_eq!(got, Some(Badge::Count(8)));
+    assert_eq!((sub_calls, main_calls, comp_calls), (0, 0, 1));
+
+    // 2) 硬渲染子窗 + allow_full=true：composed() 明确无未读时直接采信，不回退陈旧子窗。
+    let (mut sub_calls, mut comp_calls) = (0, 0);
+    let got = sample_wechat(
+        true,
+        true,
+        true,
+        || {
+            sub_calls += 1;
+            Some(Badge::Count(8))
+        },
+        || None,
+        || {
+            comp_calls += 1;
+            Some(Badge::None)
+        },
+    );
+    assert_eq!(got, Some(Badge::None));
+    assert_eq!((sub_calls, comp_calls), (0, 1));
+
+    // 3) 硬渲染子窗 + allow_full=true 且 composed() 返回 None（无 DWM 降级）：回退 sub -> main。
+    let (mut sub_calls, mut main_calls, mut comp_calls) = (0, 0, 0);
+    let got = sample_wechat(
+        true,
+        true,
+        true,
+        || {
+            sub_calls += 1;
+            None
+        },
+        || {
+            main_calls += 1;
+            Some(Badge::Dot)
+        },
+        || {
+            comp_calls += 1;
+            None
+        },
+    );
+    assert_eq!(got, Some(Badge::Dot));
+    assert_eq!((sub_calls, main_calls, comp_calls), (1, 1, 1));
+
+    // 4) 硬渲染子窗 + allow_full=false：绝不调 composed()，仅走 client 通道。
+    let mut comp_calls = 0;
+    let got = sample_wechat(
+        true,
+        true,
+        false,
+        || Some(Badge::None),
+        || None,
+        || {
+            comp_calls += 1;
+            Some(Badge::Count(8))
+        },
+    );
+    assert_eq!(got, Some(Badge::None));
+    assert_eq!(comp_calls, 0);
+
+    // 5) 软渲染子窗 + allow_full=true：PW_CLIENTONLY 返回陈旧 Badge::None 时调 composed() 复核。
+    let mut comp_calls = 0;
+    let got = sample_wechat(
+        true,
+        false,
+        true,
+        || Some(Badge::None),
+        || None,
+        || {
+            comp_calls += 1;
+            Some(Badge::Count(8))
+        },
+    );
+    assert_eq!(got, Some(Badge::Count(8)));
+    assert_eq!(comp_calls, 1);
+
+    // 6) 软渲染子窗 + allow_full=true：composed() 返回 None（无 DWM 隔离桌面）时保留原 Badge::None。
+    let got = sample_wechat(true, false, true, || Some(Badge::None), || None, || None);
+    assert_eq!(got, Some(Badge::None));
+
+    // 7) 软渲染子窗已检出角标时不额外调 composed()；无子窗时 main 返回 Badge::None 也走 composed() 复核。
+    let mut comp_calls = 0;
+    let got = sample_wechat(
+        true,
+        false,
+        true,
+        || Some(Badge::Dot),
+        || None,
+        || {
+            comp_calls += 1;
+            Some(Badge::Count(9))
+        },
+    );
+    assert_eq!(got, Some(Badge::Dot));
+    assert_eq!(comp_calls, 0);
+
+    let got = sample_wechat(
+        false,
+        false,
+        true,
+        || unreachable!("no subwindow"),
+        || Some(Badge::None),
+        || Some(Badge::Dot),
+    );
+    assert_eq!(got, Some(Badge::Dot));
+}
+
+#[test]
+fn find_wechat_badge_row_strategy_handles_hw_and_stale_recheck() {
+    // 1) 硬渲染子窗优先 composed，不调 PW_CLIENTONLY 子窗。
+    let (mut sub_calls, mut comp_calls) = (0, 0);
+    let row = find_wechat_badge_row_with(
+        true,
+        true,
+        || {
+            sub_calls += 1;
+            Some(vec![0])
+        },
+        || None,
+        || {
+            comp_calls += 1;
+            Some(vec![2])
+        },
+        |s| (s[0] == 2).then_some(2),
+    );
+    assert_eq!(row, Some(2));
+    assert_eq!((sub_calls, comp_calls), (0, 1));
+
+    // 2) 硬渲染子窗 composed 抓空时回退 sub -> main。
+    let (mut sub_calls, mut main_calls) = (0, 0);
+    let row = find_wechat_badge_row_with(
+        true,
+        true,
+        || {
+            sub_calls += 1;
+            None
+        },
+        || {
+            main_calls += 1;
+            Some(vec![1])
+        },
+        || None,
+        |s| (s[0] == 1).then_some(1),
+    );
+    assert_eq!(row, Some(1));
+    assert_eq!((sub_calls, main_calls), (1, 1));
+
+    // 3) 软渲染子窗首次 PW_CLIENTONLY 返回陈旧无角标 strip（find 返回 None），必须回退 composed 复核。
+    let (mut sub_calls, mut comp_calls) = (0, 0);
+    let row = find_wechat_badge_row_with(
+        true,
+        false,
+        || {
+            sub_calls += 1;
+            Some(vec![0])
+        },
+        || None,
+        || {
+            comp_calls += 1;
+            Some(vec![3])
+        },
+        |s| (s[0] == 3).then_some(3),
+    );
+    assert_eq!(row, Some(3));
+    assert_eq!((sub_calls, comp_calls), (1, 1));
+
+    // 4) 软渲染子窗首次已命中时不再调 composed。
+    let mut comp_calls = 0;
+    let row = find_wechat_badge_row_with(
+        true,
+        false,
+        || Some(vec![1]),
+        || None,
+        || {
+            comp_calls += 1;
+            Some(vec![2])
+        },
+        |s| (s[0] == 1).then_some(1),
+    );
+    assert_eq!(row, Some(1));
+    assert_eq!(comp_calls, 0);
 }
 
 #[test]
@@ -1395,12 +1754,144 @@ fn qq_light_background_badge_corners_not_misread() {
     }
 }
 
+#[cfg(test)]
+unsafe fn render_sidebar_and_crop_wechat_roi(
+    bg: u32,
+    red_avatar: bool,
+    badge: Option<(i32, i32, &str)>,
+    extra_red_rect: Option<(i32, i32, i32, i32)>,
+) -> (Vec<u32>, usize) {
+    let (cw, ch) = (80usize, 170usize);
+    let dc = CreateCompatibleDC(null_mut());
+    assert!(!dc.is_null());
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: cw as i32,
+            biHeight: -(ch as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr = null_mut();
+    let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    assert!(!bmp.is_null());
+    let old_bmp = SelectObject(dc, bmp);
+    std::slice::from_raw_parts_mut(ptr.cast::<u32>(), cw * ch).fill(bg);
+    let red = CreateSolidBrush(0x005151fa);
+    let old_brush = SelectObject(dc, red as _);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    if red_avatar {
+        // 微信 4.2 头像实测位于 y = 43..77 DIP，其下半截 y = 56..77 落入 ROI 上沿。
+        FillRect(
+            dc,
+            &RECT {
+                left: 18,
+                top: 43,
+                right: 52,
+                bottom: 77,
+            },
+            red,
+        );
+    }
+    if let Some((l, t, r, b)) = extra_red_rect {
+        FillRect(
+            dc,
+            &RECT {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            },
+            red,
+        );
+    }
+    if let Some((bx, by, text)) = badge {
+        let bw = match text.chars().count() {
+            0 | 1 => 15,
+            2 => 22,
+            _ => 28,
+        };
+        let bh = 15;
+        RoundRect(dc, bx, by, bx + bw, by + bh, bh, bh);
+        if !text.is_empty() {
+            let font = CreateFontW(-11, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
+            let old_font = SelectObject(dc, font as _);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, 0x00ffffff);
+            let mut r = RECT {
+                left: bx,
+                top: by,
+                right: bx + bw,
+                bottom: by + bh,
+            };
+            let u: Vec<u16> = text.encode_utf16().collect();
+            DrawTextW(
+                dc,
+                u.as_ptr(),
+                u.len() as i32,
+                &mut r,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            SelectObject(dc, old_font);
+            DeleteObject(font as _);
+        }
+    }
+    GdiFlush();
+    let full = std::slice::from_raw_parts(ptr.cast::<u32>(), cw * ch);
+    let (l, t, r, b) = badge_roi(Kind::WeChat, 96);
+    let rw = (r - l) as usize;
+    let rh = (b - t) as usize;
+    let mut roi = Vec::with_capacity(rw * rh);
+    for y in t as usize..b as usize {
+        roi.extend_from_slice(&full[y * cw + l as usize..y * cw + r as usize]);
+    }
+    roi[0] = bg.wrapping_add(0x050505);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(red as _);
+    SelectObject(dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    (roi, rw)
+}
+
+#[test]
+fn wechat_42_digit_8_red_avatar_shifted_y_and_contacts_isolation() {
+    let templates = unsafe { Templates::build() };
+    assert_eq!(badge_roi(Kind::WeChat, 96), (20, 56, 76, 132));
+
+    // 1) 微信 4.2 真实坐标聊天数字「8」(y=96..110) 准确识别。
+    let (roi, rw) = unsafe { render_sidebar_and_crop_wechat_roi(0x1f1f20, false, Some((42, 96, "8")), None) };
+    assert_eq!(detect(&roi, rw, 96, &templates), Some(Badge::Count(8)));
+
+    // 2) 红头像下半截 (y=43..77 落入 ROI y=56..77) + 聊天数字「8」(y=96..110) 共存不漏判。
+    let (roi, rw) = unsafe { render_sidebar_and_crop_wechat_roi(0x1f1f20, true, Some((42, 96, "8")), None) };
+    assert_eq!(detect(&roi, rw, 96, &templates), Some(Badge::Count(8)));
+
+    // 3) 缩放/字号导致轻微下移至 y=115..129 仍落在 ROI [56,132) 内并命中数字「8」。
+    let (roi, rw) = unsafe { render_sidebar_and_crop_wechat_roi(0x1f1f20, false, Some((42, 115, "8")), None) };
+    assert_eq!(detect(&roi, rw, 96, &templates), Some(Badge::Count(8)));
+
+    // 4) 大红块与大面积红背景不误报。
+    let (roi, rw) = unsafe { render_sidebar_and_crop_wechat_roi(0x1f1f20, false, None, Some((22, 70, 72, 118))) };
+    assert_eq!(detect(&roi, rw, 96, &templates), Some(Badge::None));
+
+    // 5) 通讯录红点位于 y=142..156 框外不误报。
+    let (roi, rw) = unsafe { render_sidebar_and_crop_wechat_roi(0x1f1f20, false, Some((42, 142, "8")), None) };
+    assert_eq!(detect(&roi, rw, 96, &templates), Some(Badge::None));
+}
+
 #[test]
 fn light_background_multi_digits_plus_and_dot() {
     let templates = unsafe { Templates::build() };
     for bg in [0xf5f5f5u32, 0x1f1f20u32] {
         let buf = unsafe { render_badge_for_test("1", bg) };
         assert_eq!(detect(&buf, 56, 96, &templates), Some(Badge::Count(1)), "bg {bg:#x}");
+        let buf = unsafe { render_badge_for_test("8", bg) };
+        assert_eq!(detect(&buf, 56, 96, &templates), Some(Badge::Count(8)), "bg {bg:#x}");
         let buf = unsafe { render_badge_for_test("12", bg) };
         assert_eq!(detect(&buf, 56, 96, &templates), Some(Badge::Count(12)), "bg {bg:#x}");
         let buf = unsafe { render_badge_for_test("99+", bg) };

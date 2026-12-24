@@ -135,6 +135,10 @@ fn fast_badge_ms(is_qq: bool) -> u32 {
     }
 }
 
+fn fast_badge_allow_full(kind: Kind) -> bool {
+    matches!(kind, Kind::WeChat | Kind::Qq)
+}
+
 fn switch_quiet_ms(is_qq: bool) -> u64 {
     if is_qq {
         SWITCH_QUIET_MS
@@ -2451,7 +2455,7 @@ impl App {
             pane: e.pane as usize,
             generation: c.generation,
             root: self.host as usize,
-            allow_full: is_qq,
+            allow_full: fast_badge_allow_full(c.kind),
         });
         e.last_badge_sample = Some(now);
     }
@@ -5497,6 +5501,8 @@ fn badge_sample_quiet_period_and_qq_parked_throttle() {
     assert_eq!(QQ_PARKED_SAMPLE_MS, 1350);
     assert_eq!(fast_badge_ms(false), 280);
     assert_eq!(fast_badge_ms(true), 380);
+    assert!(fast_badge_allow_full(Kind::WeChat));
+    assert!(fast_badge_allow_full(Kind::Qq));
 
     let t0 = Instant::now();
     let switch_at = Some(t0);
