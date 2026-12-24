@@ -905,6 +905,13 @@ fn check_release_via_redirect(
         if status == 403 || status == 429 {
             return Err(UpdateError::RateLimited);
         }
+        // 定制分支仓库尚未发布 Release 时 GitHub 返回 404，按「已是最新」处理，避免手动检查报错。
+        if status == 404 {
+            return Ok(CheckOutcome::UpToDate {
+                latest_tag: current_version.trim_start_matches(['v', 'V']).to_owned(),
+                etag: None,
+            });
+        }
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
             return Err(UpdateError::Network(format!("HTTP {status}")));
         }
