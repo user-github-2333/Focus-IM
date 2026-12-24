@@ -268,6 +268,56 @@ unsafe fn paint_mock_digit_one(w: HWND, dc: HDC) {
     DeleteObject(white);
 }
 
+unsafe fn paint_mock_wechat42_badge8(w: HWND, dc: HDC) {
+    let mut r = RECT::default();
+    GetClientRect(w, &mut r);
+    let bg = CreateSolidBrush(0x00201f1f);
+    FillRect(dc, &r, bg);
+    DeleteObject(bg);
+    let dpi = GetDpiForWindow(w).max(96) as i32;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    let red = CreateSolidBrush(0x005151fa);
+    let old_brush = SelectObject(dc, red as _);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    // 微信 4.2 红色头像下半截 (y=43..77) 落入 ROI 上沿，验证连通域不误杀下方数字角标。
+    FillRect(
+        dc,
+        &RECT {
+            left: px(18),
+            top: px(43),
+            right: px(52),
+            bottom: px(77),
+        },
+        red,
+    );
+    // 微信 4.2 聊天数字「8」角标实测位置 (y=96..110)。
+    let (bx, by, bw, bh) = (px(41), px(95), px(16), px(16));
+    RoundRect(dc, bx, by, bx + bw, by + bh, bh, bh);
+    let font = CreateFontW(-px(12), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
+    let old_font = SelectObject(dc, font as _);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, 0x00ffffff);
+    let mut tr = RECT {
+        left: bx,
+        top: by,
+        right: bx + bw,
+        bottom: by + bh,
+    };
+    let u = ['8' as u16];
+    DrawTextW(
+        dc,
+        u.as_ptr(),
+        1,
+        &mut tr,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    SelectObject(dc, old_font);
+    DeleteObject(font as _);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(red as _);
+}
+
 unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     let parent = GetParent(w);
     let badge_val = if !parent.is_null() {
@@ -277,6 +327,7 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
     };
     let has_dot = badge_val == 1;
     let has_digit = badge_val == 2;
+    let has_wx42_8 = badge_val == 8;
     match m {
         WM_PAINT => {
             if !parent.is_null() {
@@ -284,9 +335,22 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             }
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            paint_mock_badge(w, dc, has_dot);
-            if has_digit {
-                paint_mock_digit_one(w, dc);
+            let sub_mode = GetWindowLongPtrW(w, GWLP_USERDATA);
+            let composed_pass = !parent.is_null()
+                && !GetPropW(parent, w!("MOW_COMPOSED_PASS")).is_null();
+            if composed_pass {
+                RemovePropW(parent, w!("MOW_COMPOSED_PASS"));
+            }
+            if sub_mode == 2 && !composed_pass {
+                // 仅被直接 PrintWindow(sub, PW_CLIENTONLY) 抓取时返回陈旧无红点静态帧。
+                paint_mock_badge(w, dc, false);
+            } else if has_wx42_8 {
+                paint_mock_wechat42_badge8(w, dc);
+            } else {
+                paint_mock_badge(w, dc, has_dot);
+                if has_digit {
+                    paint_mock_digit_one(w, dc);
+                }
             }
             paint_mock_avatar(parent, dc);
             EndPaint(w, &ps);
@@ -296,12 +360,19 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             if !parent.is_null() {
                 maybe_block_print(parent);
             }
-            if GetWindowLongPtrW(w, GWLP_USERDATA) == 0 {
-                paint_mock_badge(w, wp as HDC, has_dot);
-                if has_digit {
-                    paint_mock_digit_one(w, wp as HDC);
+            let sub_mode = GetWindowLongPtrW(w, GWLP_USERDATA);
+            if sub_mode == 0 {
+                if has_wx42_8 {
+                    paint_mock_wechat42_badge8(w, wp as HDC);
+                } else {
+                    paint_mock_badge(w, wp as HDC, has_dot);
+                    if has_digit {
+                        paint_mock_digit_one(w, wp as HDC);
+                    }
                 }
                 paint_mock_avatar(parent, wp as HDC);
+            } else if sub_mode == 2 {
+                paint_mock_badge(w, wp as HDC, false);
             }
             0
         }
@@ -586,6 +657,10 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
         WM_PAINT => {
             let cnt = (GetPropW(w, w!("MOW_PAINT_CNT")) as usize).saturating_add(1);
             SetPropW(w, w!("MOW_PAINT_CNT"), cnt as HANDLE);
+            let sub = GetPropW(w, w!("MOW_SUB")) as HWND;
+            if !sub.is_null() && GetWindowLongPtrW(sub, GWLP_USERDATA) == 2 {
+                SetPropW(w, w!("MOW_COMPOSED_PASS"), 1 as HANDLE);
+            }
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
             SendMessageW(w, WM_PRINTCLIENT, dc as usize, 0);
@@ -944,7 +1019,8 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
         }
         MOCK_SUB_RENDER => {
             // wp=1: 主窗口返回全黑且通过 MMUIRenderSubWindow 独立渲染角标（模拟真实微信 4.x 软件渲染子窗）；
-            // wp=2: 全黑无子窗；wp=3/4: 微信/QQ 只绘制到合成表面，不响应 WM_PRINT。
+            // wp=2: 全黑无子窗；wp=3/4: 微信/QQ 只绘制到合成表面，不响应 WM_PRINT；
+            // wp=5: 微信 MMUIRenderSubWindowHW，WM_PRINTCLIENT 返回陈旧无红点静态帧，WM_PAINT 绘制最新帧。
             let old = GetPropW(w, w!("MOW_SUB")) as HWND;
             if !old.is_null() {
                 DestroyWindow(old);
@@ -952,10 +1028,10 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
             // lp=1 时模拟 QQ 独立停靠后能返回头像的合成帧。
             SetPropW(w, w!("MOW_BLACK"), (wp != 0 && lp == 0) as usize as HANDLE);
-            if matches!(wp, 1 | 3 | 4) {
+            if matches!(wp, 1 | 3 | 4 | 5) {
                 let inst = GetModuleHandleW(null());
                 let cls = match wp {
-                    3 => w!("MMUIRenderSubWindowHW"),
+                    3 | 5 => w!("MMUIRenderSubWindowHW"),
                     4 => w!("Intermediate D3D Window"),
                     _ => w!("MMUIRenderSubWindow"),
                 };
@@ -985,7 +1061,11 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 if sub.is_null() {
                     return -(GetLastError() as isize);
                 }
-                if wp >= 3 {
+                if wp == 5 {
+                    let st = GetWindowLongW(w, GWL_STYLE) as u32;
+                    SetWindowLongW(w, GWL_STYLE, (st | WS_CLIPCHILDREN) as i32);
+                    SetWindowLongPtrW(sub, GWLP_USERDATA, 2);
+                } else if wp >= 3 {
                     SetWindowLongPtrW(sub, GWLP_USERDATA, 1);
                 }
                 SetPropW(w, w!("MOW_SUB"), sub as HANDLE);
@@ -9204,5 +9284,144 @@ fn isolated_desktop_disables_glass_and_switches_wechat_qq_cleanly() {
         let _ = fs::remove_file(&config);
         let _ = fs::remove_file(&qq);
         println!("PASS: isolated desktop disables glass host and cleanly handles WeChat/QQ/collapse/theme transitions");
+    });
+}
+
+#[test]
+fn wechat_hw_stale_clientonly_badge_uses_composed_and_fast_clears() {
+    test_desktop("wx-hw-stale-badge", |exe, mock, label| unsafe {
+        let config = exe.with_file_name("FocusWindow.json");
+        let _ = fs::remove_file(&config);
+        let p_hw = spawn(mock, "--exact mock_window", label);
+        let wx_hw = find(&p_hw, w!("Qt51514QWindowIcon"));
+        let p_other = spawn(mock, "--exact mock_window", label);
+        let wx_other = find(&p_other, w!("Qt51514QWindowIcon"));
+        // wx_hw 使用 MMUIRenderSubWindowHW 陈旧帧模式：PW_CLIENTONLY 返回有对比度但无红点的旧帧，
+        // PW_RENDERFULLCONTENT 绘制红头像下半截 + 微信 4.2 坐标数字角标「8」。
+        assert_eq!(send(wx_hw, MOCK_SUB_RENDER, 5, 0), 0);
+        let sub = FindWindowExW(wx_hw, null_mut(), w!("MMUIRenderSubWindowHW"), null());
+        assert!(!sub.is_null());
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("both mock WeChat discovered", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both mock WeChat attached", || {
+            !GetParent(wx_hw).is_null() && !GetParent(wx_other).is_null()
+        });
+
+        let hw_idx = (0..2usize)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) as HWND == wx_hw)
+            .unwrap();
+        let other_idx = 1 - hw_idx;
+        let total_unread = || (send(host, WM_APP + 7, 0, 0) >> 8) as u32;
+        let pulse_bits = || send(host, WM_APP + 7, 0, 0);
+
+        // 1) 前台活跃态：切换至 wx_hw，触发数字角标「8」。
+        send(host, WM_APP + 4, hw_idx, 0);
+        wait_for("wx_hw active in host", || {
+            send(host, QUERY_STATE, 1, 0) == hw_idx && in_host(host, wx_hw)
+        });
+        send(wx_hw, WM_APP, 8, 0);
+
+        // 先自证前置条件：子窗 PW_CLIENTONLY 确实抓出有对比度但零红像素的陈旧帧（旧逻辑会在此短路）。
+        {
+            let dpi = GetDpiForWindow(wx_hw).clamp(96, 480) as i32;
+            let px = |n: i32| (n * dpi + 48) / 96;
+            let (tw, th) = (px(76), px(132));
+            let dc = CreateCompatibleDC(null_mut());
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: tw,
+                    biHeight: -th,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut ptr = null_mut();
+            let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+            assert!(!bmp.is_null());
+            let old = SelectObject(dc, bmp);
+            // 先排空 WM_APP 引起的常规失效重绘，再验证独立 PrintWindow(sub, PW_CLIENTONLY) 返回陈旧无红点帧。
+            UpdateWindow(wx_hw);
+            UpdateWindow(sub);
+            let printed = PrintWindow(
+                sub,
+                dc,
+                windows_sys::Win32::Storage::Xps::PW_CLIENTONLY,
+            );
+            assert_ne!(printed, 0);
+            GdiFlush();
+            let buf = std::slice::from_raw_parts(ptr.cast::<u32>(), (tw * th) as usize);
+            let mut contrast = false;
+            let mut red = 0usize;
+            let first = buf[px(56) as usize * tw as usize + px(20) as usize] & 0xffffff;
+            for y in px(56) as usize..px(132) as usize {
+                for x in px(20) as usize..px(76) as usize {
+                    let p = buf[y * tw as usize + x];
+                    contrast |= (p & 0xffffff) != first;
+                    let [b, g, r, _] = p.to_le_bytes();
+                    if r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 {
+                        red += 1;
+                    }
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            assert!(contrast, "stale PW_CLIENTONLY frame must have contrast");
+            assert_eq!(red, 0, "stale PW_CLIENTONLY frame must have zero red pixels");
+        }
+
+        wait_for("foreground HW WeChat shows badge count 8 despite stale PW_CLIENTONLY", || {
+            total_unread() == 8 && (pulse_bits() & 1) != 0
+        });
+
+        // 2) 前台点击后快速消角标：依赖 sample_fast_badge 的 allow_full=true 穿透陈旧帧。
+        let pane = GetParent(wx_hw);
+        let dpi = GetDpiForWindow(pane).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let body_lp = (((px(180) as u16) as isize) << 16) | ((px(180) as u16) as isize);
+        send(wx_hw, WM_APP, 0, 0);
+        let t0 = Instant::now();
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        thread::sleep(Duration::from_millis(180));
+        assert_eq!(total_unread(), 8, "quiet window must keep badge during 0~180ms");
+        wait_for("foreground HW WeChat badge cleared rapidly", || {
+            total_unread() == 0
+        });
+        let clear_ms = t0.elapsed();
+        assert!(
+            clear_ms < Duration::from_millis(700),
+            "expected HW fast badge clear < 700ms, got {}ms",
+            clear_ms.as_millis()
+        );
+
+        // 3) 后台离屏 parked 态：切到 wx_other 让 wx_hw 进入独立后台 surface，再发数字角标「8」。
+        send(host, WM_APP + 4, other_idx, 0);
+        wait_for("wx_hw parked offscreen while wx_other active", || {
+            in_host(host, wx_other) && GetAncestor(wx_hw, GA_ROOT) != host
+        });
+        send(wx_hw, WM_APP, 8, 0);
+        wait_for("parked HW WeChat shows badge count 8 despite stale PW_CLIENTONLY", || {
+            total_unread() == 8 && (pulse_bits() & 1) != 0
+        });
+        send(wx_hw, WM_APP, 0, 0);
+        wait_for("parked HW WeChat badge cleared", || total_unread() == 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(p_hw);
+        drop(p_other);
+        let _ = fs::remove_file(&config);
+        println!(
+            "PASS: MMUIRenderSubWindowHW stale PW_CLIENTONLY uses composed frame (count=8, fast_clear={}ms, parked count=8)",
+            clear_ms.as_millis()
+        );
     });
 }
