@@ -2806,9 +2806,10 @@ unsafe fn feishu_avatar_rect(hwnd: HWND) -> Option<windows::Win32::Foundation::R
     if cr.right < px(120) || cr.bottom < px(120) {
         return None;
     }
-    // 润工作/飞书/Lark 的导航头像按钮在客户区 (18,21)-(49,52) DIP，31 DIP 正方形。
-    let mut tl = POINT { x: px(18), y: px(21) };
-    let mut br = POINT { x: px(49), y: px(52) };
+    // 润工作/飞书/Lark 的导航头像按钮在客户区 (12,14)-(42,44) DIP，约 30 DIP 正方形。
+    // 注意嵌入后取的是客户区原点，不能用带窗口边框的整窗截图坐标。
+    let mut tl = POINT { x: px(12), y: px(14) };
+    let mut br = POINT { x: px(42), y: px(44) };
     if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
         return None;
     }
