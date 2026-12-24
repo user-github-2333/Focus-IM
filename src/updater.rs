@@ -19,15 +19,16 @@ use windows_sys::Win32::{
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[allow(dead_code)]
+// 定制分支只从自己的仓库检查更新，避免被上游官方 Release 覆盖掉飞书系/钉钉适配。
 pub const DEFAULT_RELEASE_API: &str =
-    "https://api.github.com/repos/Oct1AtJoe/FocusWindow/releases/latest";
+    "https://api.github.com/repos/user-github-2333/FocusWindow-IM/releases/latest";
 pub const DEFAULT_RELEASE_PAGE: &str =
-    "https://github.com/Oct1AtJoe/FocusWindow/releases/latest";
+    "https://github.com/user-github-2333/FocusWindow-IM/releases/latest";
 const GITHUB_WEB_ORIGIN: &str = "https://github.com";
 const GITHUB_API_TAGS_BASE: &str =
-    "https://api.github.com/repos/Oct1AtJoe/FocusWindow/releases/tags";
+    "https://api.github.com/repos/user-github-2333/FocusWindow-IM/releases/tags";
 const GITHUB_EXPANDED_ASSETS_BASE: &str =
-    "https://github.com/Oct1AtJoe/FocusWindow/releases/expanded_assets";
+    "https://github.com/user-github-2333/FocusWindow-IM/releases/expanded_assets";
 pub const UPDATE_EVENT: u32 = WM_APP + 21;
 
 const ASSET_NAME: &str = "FocusWindow.exe";
