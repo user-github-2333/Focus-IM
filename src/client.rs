@@ -1292,15 +1292,14 @@ impl Client {
             self.failed = Some(msg);
             return Err(msg);
         }
-        // QQ NT 通常为 PMv1，润工作为 PMv2；只在创建本进程的容器时临时切换线程上下文。
+        // QQ NT 通常为 PMv1、钉钉为 SystemAware，而宿主是 PMv2；只在创建本进程的容器时
+        // 临时切换到客户端自身的 DPI 上下文，让容器与客户端保持一致，避免跨感知级别重父化。
         let dpi = GetWindowDpiAwarenessContext(w);
-        let previous = if self.kind == Kind::Qq
-            && AreDpiAwarenessContextsEqual(dpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) != 0
-            && AreDpiAwarenessContextsEqual(
-                GetWindowDpiAwarenessContext(host),
-                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-            ) != 0
-        {
+        let mismatch = AreDpiAwarenessContextsEqual(dpi, GetWindowDpiAwarenessContext(host)) == 0;
+        let compatible_mismatch = self.kind == Kind::DingTalk
+            || (self.kind == Kind::Qq
+                && AreDpiAwarenessContextsEqual(dpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) != 0);
+        let previous = if mismatch && compatible_mismatch {
             SetThreadDpiAwarenessContext(dpi)
         } else {
             null_mut()
