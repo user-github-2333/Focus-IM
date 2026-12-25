@@ -2822,41 +2822,29 @@ fn isolated_desktop() {
             wait_for("tray test attaches second", || {
                 GetAncestor(second, GA_ROOT) == tray_host
             });
-            thread::sleep(Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(450));
+            let pane = GetParent(second);
+            assert!(!pane.is_null());
+            send(second, MOCK_TRAY_HIDE_MODE, 1, 0);
             PostMessageW(second, MOCK_HIDE, 0, 0);
-            wait_for("child hide triggers host close", || {
-                IsWindow(tray_host) == 0 || IsWindowVisible(tray_host) == 0
+            wait_for("self-hide without a tray minimizes instead of exiting", || {
+                IsIconic(tray_host) != 0 && GetParent(second) == pane && list_count(tray_host) == 1
             });
-            let still_running =
-                WaitForSingleObject(tray_app.0.hProcess, 150) != WAIT_OBJECT_0;
-            if still_running && IsWindow(tray_host) != 0 {
-                // 新行为：微信自身隐藏兜底只把宿主收至 Focus 托盘，保持嵌入不 detach；恢复宿主后微信重新可见。
-                let pane = GetParent(second);
-                assert!(!pane.is_null());
-                wait_for("host hidden to tray keeping child embedded", || {
-                    IsWindowVisible(tray_host) == 0
-                        && GetParent(second) == pane
-                        && list_count(tray_host) == 1
-                });
-                thread::sleep(Duration::from_millis(GetDoubleClickTime() as u64 + 150));
-                send(tray_host, WM_APP + 1, 1, WM_LBUTTONUP as _);
-                wait_for("tray restores host and embedded child", || {
-                    IsWindowVisible(tray_host) != 0
-                        && GetParent(second) == pane
-                        && IsWindowVisible(second) != 0
-                        && GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE != 0
-                });
-                send(tray_host, WM_COMMAND, 202, 0);
-                println!("PASS: child self-hide hides host to tray keeping embed, host reopen restores visible child");
-            } else {
-                println!("No tray on this desktop: verified child close -> host exit fallback");
-            }
+            assert_eq!(WaitForSingleObject(tray_app.0.hProcess, 150), WAIT_TIMEOUT);
+            send(tray_host, WM_COMMAND, 207, 0);
+            wait_for("taskbar restores host and embedded child", || {
+                IsWindowVisible(tray_host) != 0 && IsIconic(tray_host) == 0
+                    && GetParent(second) == pane
+                    && IsWindowVisible(second) != 0
+                    && GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE != 0
+            });
+            send(tray_host, WM_COMMAND, 202, 0);
             assert_eq!(
                 WaitForSingleObject(tray_app.0.hProcess, 4000),
                 WAIT_OBJECT_0
             );
             assert!(GetParent(second).is_null());
-            // 无论托盘隐藏后退出还是无托盘回退退出，释放时都正常 detach 并按原可见态恢复，不进入内部隐藏锁态。
+            // 仅在主动退出时释放，恢复原可见状态。
             assert_ne!(GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE, 0);
             PostMessageW(second, WM_CLOSE, 0, 0);
             println!(
@@ -4628,6 +4616,7 @@ fn pane_click_gates_nchittest_and_cancels_focus_unread() {
 #[test]
 fn qq_ime_focus_activation_and_unpark_order() {
     test_desktop("qq-ime-focus", |exe, mock, label| unsafe {
+        let (tray_wnd, tray_thread) = spawn_mock_tray(GetThreadDesktop(GetCurrentThreadId()));
         let wx_proc = spawn(mock, "--exact mock_window", label);
         let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
 
@@ -4794,6 +4783,7 @@ fn qq_ime_focus_activation_and_unpark_order() {
         // 模拟 QQ 主窗处理 Esc 后自行隐藏，保留原容器，托盘恢复仍归还焦点。
         thread::sleep(Duration::from_millis(450));
         let pane = GetParent(q);
+        send(q, MOCK_TRAY_HIDE_MODE, 1, 0);
         PostMessageW(q, MOCK_HIDE, 0, 0);
         wait_for("QQ self-hide keeps the pane", || {
             IsWindowVisible(host) == 0 && GetParent(q) == pane && IsWindow(pane) != 0
@@ -4807,6 +4797,8 @@ fn qq_ime_focus_activation_and_unpark_order() {
         send(q, MOCK_SUB_RENDER, 0, 0);
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        PostMessageW(tray_wnd, WM_CLOSE, 0, 0);
+        tray_thread.join().unwrap();
         drop(qq_proc);
         drop(wx_proc);
         fs::remove_file(qq).unwrap();
@@ -6134,8 +6126,12 @@ fn qq_pop_out_reveals_minimized_and_preserves_normal_state() {
             GetAncestor(min_qq, GA_ROOT) == host
         });
         let click_account_menu_detach = |idx: usize| {
+            // 模拟真实右键的先激活再抬起，避免上一个独立窗口的延迟失活关闭刚弹出的菜单。
+            SetForegroundWindow(host);
+            send(host, WM_NULL, 0, 0);
             let acc_pt = hit_pt(host, 1, idx as isize);
             assert!(acc_pt >= 0);
+            send(host, WM_RBUTTONDOWN, 0, acc_pt);
             PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
             let mut menu = null_mut();
             wait_for("account menu open", || {
@@ -6654,8 +6650,12 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
         let px = |n: i32| (n * dpi + 48) / 96;
 
         let click_account_menu_detach = |idx: usize| {
+            // 模拟真实右键的先激活再抬起，避免上一个独立窗口的延迟失活关闭刚弹出的菜单。
+            SetForegroundWindow(host);
+            send(host, WM_NULL, 0, 0);
             let acc_pt = hit_pt(host, 1, idx as isize);
             assert!(acc_pt >= 0);
+            send(host, WM_RBUTTONDOWN, 0, acc_pt);
             PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
             let mut menu = null_mut();
             wait_for("account menu open", || {

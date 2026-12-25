@@ -41,6 +41,7 @@ use desktop::Settings;
 
 const CLASS: *const u16 = w!("FocusWindow.Host");
 const CLIENT_EVENT: u32 = WM_APP + 5;
+const CLIENT_SELF_HIDE: u32 = WM_APP + 23;
 const RESIZE: u32 = WM_APP + 6;
 const MODAL_TRIGGER: u32 = WM_APP + 13;
 const SCAN_TIMER: usize = 1;
@@ -1959,7 +1960,7 @@ impl App {
                 let c = &self.clients[i];
                 if c.kind.keep_on_hide() && IsWindow(c.hwnd) != 0 {
                     self.control_guard = Some(Instant::now());
-                    PostMessageW(self.host, WM_CLOSE, 0, 0);
+                    PostMessageW(self.host, CLIENT_SELF_HIDE, c.hwnd as usize, 0);
                     return true;
                 } else if self
                     .clients
@@ -4667,7 +4668,15 @@ impl App {
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
-            WM_CLOSE => {
+            WM_CLOSE | CLIENT_SELF_HIDE => {
+                // 客户端刚隐藏后可能已经切号或恢复。过期事件不能收起当前账号。
+                if m == CLIENT_SELF_HIDE && !self.current().is_some_and(|c| {
+                    c.hwnd as usize == wp && c.kind.keep_on_hide() && c.embedded.is_some()
+                        && c.valid() && !c.parked()
+                        && GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0
+                }) {
+                    return Some(0);
+                }
                 KillTimer(w, FAST_BADGE_TIMER);
                 KillTimer(w, FIT_TIMER);
                 self.save_window_rect();
@@ -4720,6 +4729,11 @@ impl App {
                     } else {
                         ShowWindow(w, SW_HIDE);
                     }
+                } else if m == CLIENT_SELF_HIDE {
+                    // Explorer 重启等情况下托盘可能暂不可用。保留任务栏入口，不能因按 Esc 退出。
+                    self.deactivate_all();
+                    ShowWindow(w, SW_MINIMIZE);
+                    SetTimer(w, PARK_TIMER, 220, None);
                 } else {
                     self.command(desktop::EXIT, 0);
                 }
@@ -5994,7 +6008,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                 PostMessageW(w, m, wp, lp);
                 Some(0)
             }
-            WM_CLOSE => {
+            WM_CLOSE | CLIENT_SELF_HIDE => {
                 // 重入期间收到的关闭请求不丢弃，待当前事件返回后再处理。
                 PostMessageW(w, m, wp, lp);
                 Some(0)
