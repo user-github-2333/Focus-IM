@@ -382,10 +382,12 @@ struct App {
     msaa: HashMap<usize, MsaaPoll>,
 }
 
-// available：客户端已确认开放辅助功能树（带启动参数启动）；last：上次请求时间。
+// available：客户端已确认开放辅助功能树（带启动参数启动）；last：上次请求时间；
+// misses：连续读不到的次数（客户端没带启动参数时逐步拉长间隔，不再频繁探测）。
 struct MsaaPoll {
     available: bool,
     last: Option<Instant>,
+    misses: u32,
 }
 
 thread_local! {
@@ -530,11 +532,17 @@ impl App {
             .or_insert(MsaaPoll {
                 available: false,
                 last: None,
+                misses: 0,
             });
         // 当前正在看的账号保持较快刷新；宿主不在前台且长时间无输入时降频。
         let idle_slow = !host_foreground && idle_ms >= USER_IDLE_SLOW_MS;
         let interval = if !state.available {
-            1500
+            // 客户端没带启动参数时辅助功能树不会出现：连续读不到后逐步拉长间隔。
+            if state.misses >= 8 {
+                10_000
+            } else {
+                1_500
+            }
         } else if active && host_live && host_foreground {
             600
         } else if idle_slow {
@@ -551,6 +559,9 @@ impl App {
             return state.available;
         }
         state.last = Some(now);
+        if !state.available {
+            state.misses = state.misses.saturating_add(1);
+        }
         if self
             .account_tx
             .try_send(client::UiaRequest::FeishuUnread {
@@ -4415,6 +4426,7 @@ impl App {
                         // 客户端已开放辅助功能树：此后飞书系未读完全由 MSAA 提供，不再截图。
                         if let Some(state) = self.msaa.get_mut(&res.hwnd) {
                             state.available = true;
+                            state.misses = 0;
                         }
                     }
                     if let Some(c) = self.clients.iter_mut().find(|c| {

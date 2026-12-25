@@ -50,6 +50,10 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Unit tests (release gate)
+        shell: bash
+        run: cargo test --release --locked --bin focus
+
       - name: Compile tests (no run)
         shell: bash
         run: cargo test --release --locked --no-run
