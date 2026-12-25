@@ -3016,7 +3016,7 @@ impl App {
         }
         // 明确的原生还原事件可能紧跟最小化和离屏停靠发生。
         // 只接纳主窗自身、宿主可见且已最小化的还原，后台焦点变化不能唤醒托盘。
-        let native_restore = event == EVENT_SYSTEM_MINIMIZEEND && c.hwnd == hwnd
+        let native_restore = event == EVENT_SYSTEM_MINIMIZEEND && self.clients[i].hwnd == hwnd
             && IsIconic(self.host) != 0 && IsWindowVisible(self.host) != 0;
         if self_triggered && !native_restore {
             return;

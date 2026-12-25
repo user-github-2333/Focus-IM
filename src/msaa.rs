@@ -328,6 +328,26 @@ impl Target {
     }
 }
 
+fn list_offset(root_x: i32, row_x: i32, row_width: i32, dpi: i32) -> Option<i32> {
+    let left = row_x.checked_sub(root_x)?.checked_add(row_width)?;
+    (scale(216, dpi)..=scale(440, dpi)).contains(&left).then_some(left)
+}
+
+// 只在用户请求直达时重新定位。分组栏展开/收起会改变右边界，不能沿用旧位置。
+pub unsafe fn unread_list_left(hwnd: HWND) -> Option<i32> {
+    let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
+    let (target, badge) = Target::locate(hwnd, dpi)?;
+    if badge == Badge::None {
+        return None;
+    }
+    let (x, _, width, _) = location(&target.rows[0])?;
+    let mut origin = POINT::default();
+    if ClientToScreen(hwnd, &mut origin) == 0 || location(&target.root)? != target.bounds {
+        return None;
+    }
+    list_offset(origin.x, x, width, dpi)
+}
+
 impl Reader {
     pub fn new(hwnd: usize) -> Self {
         Self { hwnd, samples: Samples::new() }
@@ -355,6 +375,15 @@ mod tests {
         assert_eq!(parse_badge_name("0"), Some(Badge::None));
         assert_eq!(parse_badge_name("日历 25"), None);
         assert_eq!(parse_badge_name("消息"), None);
+    }
+
+    #[test]
+    fn list_offset_tracks_group_width_dpi_and_negative_monitor_origins() {
+        assert_eq!(list_offset(0, 225, 200, 120), Some(425));
+        assert_eq!(list_offset(-1405, -1180, 60, 120), Some(285));
+        assert_eq!(list_offset(100, 280, 160, 96), Some(340));
+        assert_eq!(list_offset(0, 18, 24, 96), None);
+        assert_eq!(list_offset(0, 900, 200, 120), None);
     }
 
     #[test]

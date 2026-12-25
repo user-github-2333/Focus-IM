@@ -720,7 +720,116 @@ pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> 
     find_render_subwindow_info(w).map(|(sub, ox, oy, _)| (sub, ox, oy))
 }
 
-// 按客户区坐标裁剪并只读取左上角消息图标的角标区，不使用桌面 DC、不落盘。
+// 飞书系仅在可见区域读取导航角标或会话数字角标窄条。遮挡、移位时放弃，绝不回退 PrintWindow。
+unsafe fn visible_strip(
+    w: HWND,
+    dc: HDC,
+    (left, top, right, bottom): (i32, i32, i32, i32),
+    dpi: i32,
+    rows: &[Option<(i32, i32, i32, i32)>],
+) -> Option<Vec<u32>> {
+    let mut origin = POINT::default();
+    if ClientToScreen(w, &mut origin) == 0 {
+        return None;
+    }
+    let (sl, st, sr, sb) = (
+        origin.x + left,
+        origin.y + top,
+        origin.x + right,
+        origin.y + bottom,
+    );
+    let (vx, vy) = (
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+    );
+    let (vw, vh) = (
+        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    );
+    if sl < vx || st < vy || sr > vx + vw || sb > vy + vh {
+        return None;
+    }
+    let belongs = |x: i32, y: i32| {
+        let hit = WindowFromPoint(POINT { x, y });
+        hit == w || (!hit.is_null() && IsChild(w, hit) != 0)
+    };
+    let uncovered = || {
+        // 采样框左沿贴着客户区边缘，会被宿主的 6 DIP 边缘缩放层（兄弟窗）压住；
+        // 校验点向内缩 8 DIP，既能确认角标区未被其它窗口遮挡，也不会误判成被遮挡。
+        let inset = if rows.is_empty() { (8 * dpi + 48) / 96 } else { 1 };
+        let (il, it, ir, ib) = (sl + inset, st + inset, sr - 1 - inset, sb - 1 - inset);
+        let cx = (sl + sr) / 2;
+        let cy = (st + sb) / 2;
+        [(il, it), (ir, it), (il, ib), (ir, ib), (cx, cy)]
+            .into_iter()
+            .all(|(x, y)| belongs(x, y))
+            && rows.iter().flatten().all(|&(l, t, r, b)| {
+                let cy = st + (t + b) / 2 - top;
+                [l, (l + r) / 2, r - 1].iter().all(|x| belongs(sl + x - left, cy))
+            })
+    };
+    if !uncovered() || ClientToScreen(w, &mut origin) == 0 {
+        return None;
+    }
+    // 校验期间窗口可能被重新停靠/移动，起止坐标一致才继续。
+    if (origin.x + left, origin.y + top) != (sl, st) {
+        return None;
+    }
+    let (tl, tt, tr, tb) = (0, 0, right - left, bottom - top);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: tr,
+            biHeight: -tb,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr = null_mut();
+    let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    if bmp.is_null() {
+        return None;
+    }
+    let old = SelectObject(dc, bmp);
+    std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (tr * tb) as usize).fill(0);
+    let mut out = None;
+    let screen = GetDC(null_mut());
+    if !screen.is_null() {
+        let ready = IntersectClipRect(dc, tl, tt, tr, tb) > 1;
+        let blit = ready
+            && BitBlt(
+                dc,
+                tl,
+                tt,
+                tr - tl,
+                tb - tt,
+                screen,
+                sl,
+                st,
+                SRCCOPY,
+            ) != 0
+            && GdiFlush() != 0
+            && uncovered()
+            && ClientToScreen(w, &mut origin) != 0
+            && (origin.x + left, origin.y + top) == (sl, st);
+        ReleaseDC(null_mut(), screen);
+        if blit {
+            let mut pixels = Vec::with_capacity(((tr - tl) * (tb - tt)) as usize);
+            for y in tt..tb {
+                let row = ptr.cast::<u32>().add((y * tr + tl) as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(row, (tr - tl) as usize));
+            }
+            out = Some(pixels);
+        }
+    }
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    out
+}
+
+// 按客户区坐标裁剪并只读取左上角消息图标的角标区，不落盘。
 // 注意 badge_roi 返回 (left, top, right, bottom)，不是宽高，避免再次漏掉飞书系/钉钉角标。
 unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -> Option<Badge> {
     let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
@@ -778,110 +887,12 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     };
     // QQ 的 D3D 窗口仅在合成帧中绘制角标。读取前后都校验容器归属。
     let composed = || capture(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0);
-    // 飞书系（尤其润工作）在宿主前台可见时直接从屏幕读取左上角角标区：
-    // 绝不向运行中的润工作发送 PrintWindow/WM_PRINT（Chromium 会同步等待渲染帧，耗时数百 ms 到数秒，
-    // 还会阻塞单线程采样队列，拖慢当前活跃账号的未读响应），只读取屏幕合成后的最新帧。
-    // 仅当整个角标区都在虚拟屏幕内且完全属于该窗口时才采信，被遮挡或离屏停靠时返回 None。
-    let screen_visible = || -> Option<Badge> {
-        let mut origin = POINT::default();
-        if ClientToScreen(w, &mut origin) == 0 {
-            return None;
-        }
-        let (sl, st, sr, sb) = (
-            origin.x + left,
-            origin.y + top,
-            origin.x + right,
-            origin.y + bottom,
-        );
-        let (vx, vy) = (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-        );
-        let (vw, vh) = (
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        );
-        if sl < vx || st < vy || sr > vx + vw || sb > vy + vh {
-            return None;
-        }
-        let belongs = |x: i32, y: i32| {
-            let hit = WindowFromPoint(POINT { x, y });
-            hit == w || (!hit.is_null() && IsChild(w, hit) != 0)
-        };
-        let uncovered = || {
-            // 采样框左沿贴着客户区边缘，会被宿主的 6 DIP 边缘缩放层（兄弟窗）压住；
-            // 校验点向内缩 8 DIP，既能确认角标区未被其它窗口遮挡，也不会误判成被遮挡。
-            let inset = (8 * dpi + 48) / 96;
-            let (il, it, ir, ib) = (sl + inset, st + inset, sr - 1 - inset, sb - 1 - inset);
-            let cx = (sl + sr) / 2;
-            let cy = (st + sb) / 2;
-            [(il, it), (ir, it), (il, ib), (ir, ib), (cx, cy)]
-                .into_iter()
-                .all(|(x, y)| belongs(x, y))
-        };
-        if !uncovered() || ClientToScreen(w, &mut origin) == 0 {
-            return None;
-        }
-        // 校验期间窗口可能被重新停靠/移动，起止坐标一致才继续。
-        if (origin.x + left, origin.y + top) != (sl, st) {
-            return None;
-        }
-        let (tl, tt, tr, tb) = (left, top, right, bottom);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: tr,
-                biHeight: -tb,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut ptr = null_mut();
-        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
-        if bmp.is_null() {
-            return None;
-        }
-        let old = SelectObject(dc, bmp);
-        std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (tr * tb) as usize).fill(0);
-        let mut out = None;
-        let screen = GetDC(null_mut());
-        if !screen.is_null() {
-            let ready = IntersectClipRect(dc, tl, tt, tr, tb) > 1;
-            let blit = ready
-                && BitBlt(
-                    dc,
-                    tl,
-                    tt,
-                    tr - tl,
-                    tb - tt,
-                    screen,
-                    sl,
-                    st,
-                    SRCCOPY,
-                ) != 0
-                && GdiFlush() != 0
-                && uncovered();
-            ReleaseDC(null_mut(), screen);
-            if blit {
-                let mut pixels = Vec::with_capacity(((tr - tl) * (tb - tt)) as usize);
-                for y in tt..tb {
-                    let row = ptr.cast::<u32>().add((y * tr + tl) as usize);
-                    pixels.extend_from_slice(std::slice::from_raw_parts(row, (tr - tl) as usize));
-                }
-                out = detect(&pixels, (tr - tl) as usize, dpi as usize, templates);
-            }
-        }
-        SelectObject(dc, old);
-        DeleteObject(bmp);
-        out
-    };
     let result = match kind {
         Kind::Qq if allow_full => composed(),
         Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
         // 飞书系只走屏幕 BitBlt：返回 None 时调用方保留上一次未读结果，绝不回退 PrintWindow。
-        Kind::Feishu if allow_full => screen_visible(),
+        Kind::Feishu if allow_full => visible_strip(w, dc, (left, top, right, bottom), dpi, &[])
+            .and_then(|pixels| detect(&pixels, (right - left) as usize, dpi as usize, templates)),
         Kind::Feishu => None,
         Kind::DingTalk if allow_full => {
             composed().or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
@@ -985,13 +996,14 @@ pub(crate) unsafe fn find_wechat_badge_row(
     templates: &Templates,
 ) -> Option<usize> {
     // 实测微信 4.x 会话头像右上角角标中心在相对行左上角 (48, 14) DIP；避开 y>=28 头像中下部图案。
-    find_row_badge(w, rows, (34, 3, 66, 26), templates)
+    find_row_badge(w, Kind::WeChat, rows, (34, 3, 66, 26), templates)
 }
 
 // 按行矩形与角标相对偏移采样红色数字角标。偏移为 DIP，负值表示从行右/下边缘回退，
 // 便于适配徽标在行尾（钉钉）而不是头像右上角（微信/飞书）的客户端。
 pub(crate) unsafe fn find_row_badge(
     w: HWND,
+    kind: Kind,
     rows: &[(i32, i32, i32, i32)],
     badge: (i32, i32, i32, i32),
     templates: &Templates,
@@ -1031,6 +1043,22 @@ pub(crate) unsafe fn find_row_badge(
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
         return None;
+    }
+    let find = |strip: &[u32]| {
+        find_badge_row_in_strip(
+            strip,
+            (max_r - min_l) as usize,
+            (max_b - min_t) as usize,
+            (min_l, min_t),
+            &boxes,
+            dpi as usize,
+            templates,
+        )
+    };
+    if kind == Kind::Feishu {
+        let pixels = visible_strip(w, dc, (min_l, min_t, max_r, max_b), dpi, &boxes);
+        DeleteDC(dc);
+        return pixels.as_deref().and_then(find);
     }
     let grab = |target: HWND, flags: u32, ox: i32, oy: i32| -> Option<Vec<u32>> {
         let (tl, tt, tr, tb) = (min_l - ox, min_t - oy, max_r - ox, max_b - oy);
@@ -1091,17 +1119,7 @@ pub(crate) unsafe fn find_row_badge(
         || sub.and_then(|(s, ox, oy, _)| grab(s, PW_CLIENTONLY, ox, oy)),
         || grab(w, PW_CLIENTONLY, 0, 0),
         || grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0),
-        |strip| {
-            find_badge_row_in_strip(
-                strip,
-                (max_r - min_l) as usize,
-                (max_b - min_t) as usize,
-                (min_l, min_t),
-                &boxes,
-                dpi as usize,
-                templates,
-            )
-        },
+        find,
     );
     DeleteDC(dc);
     result

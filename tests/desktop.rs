@@ -3087,6 +3087,30 @@ fn account_note_and_number_reuse() {
 }
 
 #[test]
+fn disabled_wechat_jump_keeps_session_on_tray_activation() {
+    test_desktop("wx-no-jump", |exe, mock, label| unsafe {
+        fs::write(exe.with_extension("json"), r#"{"wechat_unread_click": false}"#).unwrap();
+        let proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&proc, w!("Qt51514QWindowIcon"));
+        send(wx, MOCK_SESSIONS, 1, 0);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("wechat embedded", || in_host(host, wx));
+        ShowWindowAsync(host, SW_MINIMIZE);
+        wait_for("host minimized", || IsIconic(host) != 0);
+        send(wx, WM_SETTEXT, 0, w!("微信 (2)") as _);
+        wait_for("unread confirmed", || send(host, WM_APP + 7, 0, 0) >> 8 == 2);
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("tray opens account", || IsIconic(host) == 0 && in_host(host, wx));
+        thread::sleep(Duration::from_millis(850));
+        assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
+        assert_eq!(send(host, WM_APP + 7, 0, 0) >> 8, 2);
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+    });
+}
+
+#[test]
 fn tray_click_focuses_unread_session() {
     test_desktop("tray-session", |exe, mock, label| unsafe {
         let wx_proc = spawn(mock, "--exact mock_window", label);

@@ -5636,11 +5636,11 @@ struct PixelList {
 
 fn pixel_list(kind: Kind) -> Option<PixelList> {
     match kind {
-        // 润工作（120 DPI、未最大化时实测客户区）：左侧导航 0..约 215、模块栏至 228 DIP，
-        // 会话列表自 228 DIP 起、宽约 360 DIP；行高约 62 DIP，首行顶部约 208 DIP。
+        // 润工作会话列表紧邻可变宽分组栏，左边界由当前消息分组的屏幕坐标确定。
+        // 行高约 62 DIP，首行顶部约 208 DIP。
         // 头像在行左 +8 DIP，未读数字角标位于头像右上角（行左 +34..62 DIP）。
         Kind::Feishu => Some(PixelList {
-            left: 228,
+            left: 0, // 由 MSAA 提供实际像素位置
             width: 360,
             top: 208,
             pitch: 62,
@@ -5663,17 +5663,13 @@ fn pixel_list(kind: Kind) -> Option<PixelList> {
     }
 }
 
-unsafe fn pixel_visible_rows(hwnd: HWND, kind: Kind) -> Vec<(i32, i32, i32, i32)> {
-    let Some(list) = pixel_list(kind) else {
-        return Vec::new();
-    };
+unsafe fn pixel_visible_rows(hwnd: HWND, list: PixelList, left: i32) -> Vec<(i32, i32, i32, i32)> {
     let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
     let px = |n: i32| (n * dpi + 48) / 96;
     let mut cr = RECT::default();
     if GetClientRect(hwnd, &mut cr) == 0 || cr.right <= 0 || cr.bottom <= 0 {
         return Vec::new();
     }
-    let left = px(list.left);
     let right = (left + px(list.width)).min(cr.right);
     let top = px(list.top);
     let pitch = px(list.pitch);
@@ -5692,6 +5688,12 @@ unsafe fn pixel_visible_rows(hwnd: HWND, kind: Kind) -> Vec<(i32, i32, i32, i32)
 unsafe fn pixel_click_client(scope: ClickScope, cx: i32, cy: i32, cancel_gen: u64) -> bool {
     let mut pt = POINT { x: cx, y: cy };
     if ClientToScreen(scope.hwnd, &mut pt) == 0 {
+        return false;
+    }
+    let hit = WindowFromPoint(pt);
+    if GetForegroundWindow() != scope.host || hit.is_null()
+        || (hit != scope.hwnd && IsChild(scope.hwnd, hit) == 0)
+    {
         return false;
     }
     let br = windows::Win32::Foundation::RECT {
@@ -5720,7 +5722,15 @@ unsafe fn focus_pixel_unread(
     }
     let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
     let px = |n: i32| (n * dpi + 48) / 96;
-    let rows = pixel_visible_rows(hwnd, kind);
+    let left = if kind == Kind::Feishu {
+        if GetForegroundWindow() != scope.host {
+            return None;
+        }
+        msaa::unread_list_left(hwnd)?
+    } else {
+        px(list.left)
+    };
+    let rows = pixel_visible_rows(hwnd, list, left);
     if rows.is_empty() {
         return None;
     }
@@ -5731,18 +5741,18 @@ unsafe fn focus_pixel_unread(
     };
     let tmpl = templates.get_or_insert_with(|| badge::Templates::build());
     let mut found = if start < rows.len() {
-        badge::find_row_badge(hwnd, &rows[start..], list.badge, tmpl).map(|i| start + i)
+        badge::find_row_badge(hwnd, kind, &rows[start..], list.badge, tmpl).map(|i| start + i)
     } else {
         None
     };
-    if found.is_none() && !after_current && focus_gen_active(cancel_gen) {
+    if kind == Kind::DingTalk && found.is_none() && !after_current && focus_gen_active(cancel_gen) {
         // 可能停留在日历/云文档/工作台等其它模块：先点左侧「消息」导航，再复查列表。
         if pixel_click_client(scope, px(list.nav.0), px(list.nav.1), cancel_gen) {
             if !sleep_until_cancel(140, cancel_gen) {
                 return None;
             }
             if focus_gen_active(cancel_gen) {
-                found = badge::find_row_badge(hwnd, &rows, list.badge, tmpl);
+                found = badge::find_row_badge(hwnd, kind, &rows, list.badge, tmpl);
             }
         }
     }
@@ -5751,7 +5761,13 @@ unsafe fn focus_pixel_unread(
         return None;
     }
     let (l, t, _, _) = rows[idx];
-    // 点击行内文字区域（避开头像资料卡）：飞书行左 +37 DIP，钉钉行左 +72 DIP。
+    // 分组、前台或 DPI 已发生变化时，放弃这次点击。
+    if kind == Kind::Feishu && (GetForegroundWindow() != scope.host
+        || GetDpiForWindow(hwnd) as i32 != dpi || msaa::unread_list_left(hwnd)? != left)
+    {
+        return None;
+    }
+    // 点击行内文字区域，避开头像资料卡。
     if pixel_click_client(scope, l + px(list.click.0), t + px(list.click.1), cancel_gen) {
         if !sleep_until_cancel(60, cancel_gen) {
             return Some(idx);
