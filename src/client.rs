@@ -2546,6 +2546,10 @@ impl Client {
         selected: bool,
         area: RECT,
     ) -> SurfaceSync {
+        if !(live && selected) {
+            // 非活动或宿主不可见时，先收起该账号的顶层关闭热区，避免停靠/隐藏过程中残留。
+            self.sync_close_overlay(false);
+        }
         let Some(e) = &mut self.embedded else {
             return SurfaceSync::Unchanged;
         };
@@ -2615,6 +2619,7 @@ impl Client {
             e.parked = false;
             e.gpu_child_missing_since = None;
             e.last_screen_pos.set(None);
+            self.sync_close_overlay(false);
             return SurfaceSync::Restored;
         }
         let mut r = RECT::default();
@@ -2646,6 +2651,7 @@ impl Client {
             if GetWindowRect(e.surface, &mut pos) != 0 && pos.left != x {
                 SetWindowPos(e.surface, HWND_BOTTOM, x, 0, width, height, SWP_NOACTIVATE);
             }
+            self.sync_close_overlay(false);
             return SurfaceSync::Unchanged;
         }
         let pause = badge::pause_guard_for(self.hwnd as usize, badge::PAUSE_WAIT_TIMEOUT);
@@ -2720,6 +2726,8 @@ impl Client {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        // 离屏停靠后原位置的顶层关闭热区必须收起，避免宿主隐藏/最小化时残留可点击热区。
+        self.sync_close_overlay(false);
         if self.kind.chromium() {
             self.fit_child();
             RedrawWindow(
@@ -3125,13 +3133,23 @@ impl Client {
             return;
         }
         let host = GetParent(e.pane);
+        let fg = GetForegroundWindow();
+        let fg_root = if fg.is_null() {
+            null_mut()
+        } else {
+            GetAncestor(fg, GA_ROOT)
+        };
+        let host_active = !fg.is_null() && (fg == host || fg_root == host);
         let show = visible
             && !e.parked
             && !e.hidden_by_close
             && self.valid()
             && !host.is_null()
+            && host_active
+            && GetAncestor(e.pane, GA_ROOT) == host
             && IsWindowVisible(e.pane) != 0
-            && IsWindowVisible(host) != 0;
+            && IsWindowVisible(host) != 0
+            && IsIconic(host) == 0;
         let rect = if show {
             close_overlay_screen_rect(e.pane)
         } else {
@@ -3144,19 +3162,22 @@ impl Client {
             }
             return;
         };
-        // 紧贴宿主之上：宿主置顶时插在宿主自身之后；否则插在宿主上方最近一个
-        // 非置顶窗口之后（即其下方），这样热区始终高于宿主，又不会盖住其它应用。
+        // 紧贴宿主之上：跳过宿主自己拥有的窗口（隐藏的其它账号热区、悬停按钮等），
+        // 插在宿主上方最近一个非自有窗口之后（即其下方），这样热区始终高于宿主，
+        // 又不会盖住原本位于宿主上方的其它应用；没有其它窗口时放到最上层。
+        // 注意不能把 hWndInsertAfter 设为宿主自身：SetWindowPos 会把窗口压到宿主下方且不显示。
+        let mut insert_after = GetWindow(host, GW_HWNDPREV);
+        while !insert_after.is_null() && GetWindow(insert_after, GW_OWNER) == host {
+            insert_after = GetWindow(insert_after, GW_HWNDPREV);
+        }
         let host_topmost = (GetWindowLongW(host, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
-        let above = GetWindow(host, GW_HWNDPREV);
-        let insert_after = if host_topmost {
-            host
-        } else if !above.is_null()
-            && (GetWindowLongW(above, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) == 0
+        if !host_topmost
+            && !insert_after.is_null()
+            && (GetWindowLongW(insert_after, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0
         {
-            above
-        } else {
-            null_mut()
-        };
+            // 宿主位于非置顶带顶部、紧邻其上的已是置顶窗口：此时放到非置顶带顶部即紧贴宿主之上。
+            insert_after = null_mut();
+        }
         SetWindowPos(
             e.overlay,
             insert_after,
@@ -3166,6 +3187,18 @@ impl Client {
             bh,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        if IsWindowVisible(e.overlay) == 0 {
+            // 极端 Z 序变化下兜底强制显示，保证热区不会“逻辑可见但实际隐藏”。
+            SetWindowPos(
+                e.overlay,
+                null_mut(),
+                x,
+                y,
+                bw,
+                bh,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
     }
     // 宿主重新激活时补一次顶层关闭热区的 Z 序，避免被其它窗口夹在宿主之上。
     pub unsafe fn resync_close_overlay(&self, active: bool) {

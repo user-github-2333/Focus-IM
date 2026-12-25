@@ -2584,6 +2584,7 @@ impl App {
             return;
         };
         let c = &mut self.clients[i];
+        let parked_before = c.parked();
         if matches!(
             event,
             EVENT_SYSTEM_MINIMIZEEND | EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW
@@ -2696,6 +2697,11 @@ impl App {
             return;
         }
         let host_hidden_or_min = IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0;
+        if host_hidden_or_min && parked_before {
+            // 已停靠到屏外表面的账号仍可能在迁移/重绘时产生前景或焦点事件；
+            // 宿主已收起时必须忽略，否则会把 FocusWindow 从托盘自动弹出。
+            return;
+        }
         if host_hidden_or_min || self.active_index() != Some(i) {
             let had_pending = self.clients[i].pending.is_some();
             self.show(Some(i));
@@ -4080,6 +4086,11 @@ impl App {
             }
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
                 self.hover_card.hide();
+                // 失活时收起顶层关闭热区，避免它残留为其它应用上方的可点击区域；
+                // 重新激活时由下方分支按当前活动账号补回。
+                for c in &self.clients {
+                    c.clear_close_hover();
+                }
                 self.deactivate_all();
                 return None;
             }
