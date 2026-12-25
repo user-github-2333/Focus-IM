@@ -1021,7 +1021,27 @@ unsafe fn installed_path(kind: Kind) -> Option<PathBuf> {
     }
 }
 
-pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<Option<&'static str>> {
+// 只跟踪“添加账号”明确启动的进程。单实例转交给旧进程时，不按平台猜测账号。
+pub struct Launch {
+    pub label: &'static str,
+    pub kind: Kind,
+    pub pid: u32,
+    pub start_time: Option<u64>,
+    pub requested: Instant,
+}
+
+impl Launch {
+    pub fn target(&self, fresh: &[Client]) -> Option<u64> {
+        let stamp = self.start_time?;
+        let mut candidates = fresh.iter().filter(|c| {
+            c.kind == self.kind && c.pid == self.pid && c.start_time == stamp
+        });
+        let id = candidates.next()?.id;
+        candidates.next().is_none().then_some(id)
+    }
+}
+
+pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<Option<Launch>> {
     let mut path = installed_path(kind);
     if path.is_none() {
         let mut buf = [0u16; 1024];
@@ -1060,21 +1080,34 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<Option<&'static str>>
         }));
     }
     let label = kind.label_for_path(&path);
-    spawn_client_path(kind, &path)?;
-    Ok(Some(label))
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let child = spawn_client_path(kind, &path)?;
+    let mut creation = FILETIME::default();
+    let ok = GetProcessTimes(
+        child.as_raw_handle(),
+        &mut creation,
+        &mut FILETIME::default(),
+        &mut FILETIME::default(),
+        &mut FILETIME::default(),
+    );
+    let start_time = (ok != 0).then_some(
+        ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64
+    );
+    Ok(Some(Launch { label, kind, pid: child.id(), start_time, requested: Instant::now() }))
 }
 
 // 润工作等 Chromium 类客户端带此参数启动后会开放辅助功能树，
-// FocusWindow 才能在后台（托盘、屏幕外）经 MSAA 读取「消息」未读数，无需截图或 PrintWindow。
+// FocusWindow 才能在后台（托盘、屏幕外）经 MSAA 读取「未读」角标，无需截图或 PrintWindow。
 pub const FEISHU_ACCESSIBILITY_SWITCH: &str = "--force-renderer-accessibility";
 
-fn spawn_client_path(kind: Kind, path: &Path) -> io::Result<()> {
+fn spawn_client_path(kind: Kind, path: &Path) -> io::Result<std::process::Child> {
     let mut command = std::process::Command::new(path);
     command.current_dir(path.parent().unwrap_or_else(|| Path::new(".")));
     if kind == Kind::Feishu {
         command.arg(FEISHU_ACCESSIBILITY_SWITCH);
     }
-    command.spawn().map(|_| ())
+    command.spawn()
 }
 
 pub struct ScenarioLaunchResult {
@@ -1125,7 +1158,7 @@ pub unsafe fn launch_scenario(host: HWND, scenario: &Scenario) -> ScenarioLaunch
                 std::thread::sleep(Duration::from_millis(260));
             }
             match spawn_client_path(kind, &path) {
-                Ok(()) => launched += 1,
+                Ok(_) => launched += 1,
                 Err(e) => {
                     errors.push(format!("启动{label}失败：{e}"));
                     break;

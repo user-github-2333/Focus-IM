@@ -364,6 +364,8 @@ struct App {
     deferred_work: Option<DeferredWork>,
     resizing: bool,
     pending_reattach: Vec<updater::ReattachTarget>,
+    pending_launches: Vec<desktop::Launch>,
+    independent: Vec<updater::ReattachTarget>,
     pending_close_toast: Option<String>,
     update_tx: std::sync::mpsc::Sender<updater::WorkerEvent>,
     update_rx: std::sync::mpsc::Receiver<updater::WorkerEvent>,
@@ -507,6 +509,8 @@ impl App {
             deferred_work: None,
             resizing: false,
             pending_reattach: startup_args.reattach,
+            pending_launches: Vec::new(),
+            independent: Vec::new(),
             pending_close_toast: None,
             update_tx,
             update_rx,
@@ -2232,19 +2236,42 @@ impl App {
         let mut changed = self.clients.len() != n;
         let mut added = 0usize;
         let mut first_error = None;
-        for mut c in client::discover() {
-            if self.clients.iter().any(|old| old.hwnd == c.hwnd) {
-                continue;
+        let mut fresh = client::discover();
+        fresh.retain(|c| !self.clients.iter().any(|old| old.hwnd == c.hwnd));
+        self.independent.retain(|t| IsWindow(t.hwnd as HWND) != 0);
+        let mut launched = Vec::new();
+        self.pending_launches.retain(|request| {
+            if request.requested.elapsed() >= Duration::from_secs(180) {
+                return false;
             }
+            if let Some(id) = request.target(&fresh) {
+                launched.push(id);
+                return false;
+            }
+            true
+        });
+        let mut select_new = None;
+        for mut c in fresh {
             if let Some(name) = self.settings.note_for(&c) {
                 c.note = name;
             }
             let exact_reattach = reattach
                 .iter()
                 .any(|t| t.matches(c.hwnd as usize, c.pid, c.start_time));
-            if exact_reattach || startup_auto_attach || runtime_auto_attach {
-                if let Err(reason) = c.attach(self.host) {
-                    first_error.get_or_insert_with(|| format!("{} · {reason}", c.label));
+            let manual = launched.contains(&c.id);
+            let independent = self.independent.iter().any(|t| {
+                t.matches(c.hwnd as usize, c.pid, c.start_time)
+            });
+            if exact_reattach || (!independent && (manual || startup_auto_attach || runtime_auto_attach)) {
+                let foreground = GetForegroundWindow();
+                match c.attach(self.host) {
+                    Ok(()) if manual && (foreground == self.host || foreground == c.hwnd) => {
+                        select_new = Some(c.id);
+                    }
+                    Ok(()) => {}
+                    Err(reason) => {
+                        first_error.get_or_insert_with(|| format!("{} · {reason}", c.label));
+                    }
                 }
             }
             self.clients.push(c);
@@ -2291,8 +2318,19 @@ impl App {
                 PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
             }
         }
+        if !self.modal_open && !self.only_unread && IsWindowVisible(self.host) != 0
+            && IsIconic(self.host) == 0
+        {
+            if let Some(i) = select_new.and_then(|id| self.index_of(id)) {
+                self.select(i, true);
+            }
+        }
         if let Some(message) = first_error {
             self.show_toast(message);
+        } else if classic_changed && qq_classic_count > 0
+            && self.pending_launches.iter().any(|r| r.kind == Kind::Qq)
+        {
+            self.show_toast(ui::qq_classic_toast_text(qq_classic_count));
         }
         self.probe_accounts();
         added
@@ -2620,6 +2658,16 @@ impl App {
         if !self.clients[idx].detach(&mut self.taskbar_badge, true) {
             self.show_toast("窗口未能弹出，请稍后重试");
             return false;
+        }
+        // 独立窗口收进原生托盘后可能从发现列表暂时消失，重新显示时仍尊重用户的弹出操作。
+        let c = &self.clients[idx];
+        let target = updater::ReattachTarget {
+            hwnd: c.hwnd as usize,
+            pid: c.pid,
+            start_time: c.start_time,
+        };
+        if !self.independent.contains(&target) {
+            self.independent.push(target);
         }
         let name = self.clients[idx].name();
         if self.clients[idx].valid() && IsHungAppWindow(self.clients[idx].hwnd) == 0 {
@@ -5376,8 +5424,8 @@ unsafe fn run_pending_modal(host: HWND) {
                 |dlg| ACTIVE_DLG.set(dlg),
                 &mut |act| match act {
                     dialogs::AddAction::Launch(kind) => {
-                        let label = match desktop::launch(host, kind) {
-                            Ok(Some(label)) => label,
+                        let launch = match desktop::launch(host, kind) {
+                            Ok(Some(launch)) => launch,
                             Ok(None) => {
                                 let (list, classic) = APP.with(|cell| {
                                     if let Ok(mut s) = cell.try_borrow_mut() {
@@ -5418,7 +5466,13 @@ unsafe fn run_pending_modal(host: HWND) {
                         APP.with(|cell| {
                             if let Ok(mut s) = cell.try_borrow_mut() {
                                 if let Some(app) = s.as_mut() {
-                                    app.show_toast(format!("正在启动{label}，登录后可接入"));
+                                    let label = launch.label;
+                                    if launch.start_time.is_some() {
+                                        app.pending_launches.push(launch);
+                                        app.show_toast(format!("正在启动{label}，登录后尝试接入新窗口"));
+                                    } else {
+                                        app.show_toast(format!("正在启动{label}，登录后可手动接入"));
+                                    }
                                 }
                             }
                         });
@@ -6823,4 +6877,25 @@ fn rwork_rejects_title_and_tray_counts() {
     assert_eq!(c.badge_count, 3);
     c.label = "Lark";
     assert!(c.set_count(4));
+}
+
+#[test]
+fn add_account_requires_one_new_window_from_the_exact_launched_process() {
+    let mut request = desktop::Launch {
+        label: "微信", kind: Kind::WeChat, pid: 12, start_time: Some(200), requested: Instant::now(),
+    };
+    let mut fresh = vec![test_client(1), test_client(2)];
+    fresh[0].pid = 12;
+    fresh[0].start_time = 100;
+    fresh[1].pid = 17;
+    fresh[1].start_time = 200;
+    assert_eq!(request.target(&fresh), None);
+    fresh[0].start_time = 200;
+    assert_eq!(request.target(&fresh), Some(fresh[0].id));
+    fresh[1].pid = 12;
+    assert_eq!(request.target(&fresh), None);
+    fresh[1].kind = Kind::Qq;
+    assert_eq!(request.target(&fresh), Some(fresh[0].id));
+    request.start_time = None;
+    assert_eq!(request.target(&fresh), None);
 }

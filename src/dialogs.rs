@@ -2219,7 +2219,7 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         st.canvas.fill([close_x, 18.0, 32.0, 32.0], 16.0, p.hover);
     }
     st.canvas.text("×", [close_x, 17.0, 32.0, 32.0], F_BTN, p.minor);
-    st.canvas.text("启动应用，或从下方选择已发现的独立窗口接入。", [24.0, 56.0, cw - 48.0, 22.0], F_SUB, p.minor);
+    st.canvas.text("启动并接入新账号，或选择下方的独立窗口。", [24.0, 56.0, cw - 48.0, 22.0], F_SUB, p.minor);
 
     for (i, kind) in [Kind::WeChat, Kind::Qq, Kind::Feishu, Kind::DingTalk]
         .into_iter()
