@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource, IDXGISurface};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::WinRT::{
     Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
@@ -52,8 +52,8 @@ unsafe fn create_d3d_device() -> windows::core::Result<ID3D11Device> {
 
 // 捕获一个顶层窗口的最新合成帧。对象在单个线程上使用；Drop 时结束捕获会话。
 pub(crate) struct OffscreenCapture {
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
-    _device: ID3D11Device,
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -101,8 +101,8 @@ impl OffscreenCapture {
         });
         session.StartCapture()?;
         Ok(Self {
+            device,
             context,
-            _device: device,
             _item: item,
             pool,
             session,
@@ -155,7 +155,7 @@ impl OffscreenCapture {
                         desc.MiscFlags = 0;
                         let mut cache = None;
                         if self
-                            .context
+                            .device
                             .CreateTexture2D(&desc, None, Some(&mut cache))
                             .is_ok()
                         {
@@ -210,7 +210,7 @@ impl OffscreenCapture {
                 MiscFlags: 0,
             };
             let mut staging = None;
-            self.context
+            self.device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging))
                 .ok()?;
             self.staging = staging.flatten().map(|s| (s, w, h));
@@ -246,9 +246,8 @@ impl OffscreenCapture {
 
 unsafe fn dxgi_texture_of(surface: &IDirect3DSurface) -> Option<ID3D11Texture2D> {
     let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
-    let dxgi_surface: IDXGISurface = access.GetInterface().ok()?;
-    let resource: IDXGIResource = dxgi_surface.cast().ok()?;
-    resource.GetResource(&mut 0).ok()
+    // 捕获帧的表面本身就是一张 D3D11 纹理，直接取其纹理接口。
+    access.GetInterface::<IDXGISurface>().ok()?.cast().ok()
 }
 
 // =========================================================================
@@ -290,7 +289,7 @@ impl LatStats {
 }
 
 unsafe fn ping(target: HWND) -> Option<f64> {
-    let mut result = 0isize;
+    let mut result = 0usize;
     let t = Instant::now();
     let ok = SendMessageTimeoutW(
         target,
@@ -375,7 +374,6 @@ pub fn probe(args: &[String]) {
             return;
         }
         let report_path = format!("{out_dir}\\report.json");
-        let mut report = String::new();
         let wr = |report: &str| {
             if let Ok(mut f) = std::fs::File::create(&report_path) {
                 let _ = f.write_all(report.as_bytes());
@@ -430,7 +428,7 @@ pub fn probe(args: &[String]) {
             "\"size\": [{w}, {h}], \"start_ms\": {start_ms:.1}, \"seconds\": {seconds},\n{}, ",
             before.line("before")
         ));
-        report = head.clone();
+        let mut report = head.clone();
         wr(&format!("{report}\n}}\n"));
         let mut during = LatStats::default();
         let mut frames = 0usize;
