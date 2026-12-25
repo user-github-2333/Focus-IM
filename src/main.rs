@@ -24,10 +24,10 @@ use windows_sys::{
 };
 
 mod badge;
-mod capture;
 mod client;
 mod desktop;
 mod dialogs;
+mod msaa;
 mod notify;
 mod ui;
 mod updater;
@@ -168,6 +168,46 @@ fn should_skip_badge_sample(
         && last_sample.is_some_and(|last| {
             now.saturating_duration_since(last) < Duration::from_millis(QQ_PARKED_SAMPLE_MS)
         })
+}
+
+// 空闲降频：后台账号、宿主收进托盘、用户长时间没有键鼠输入时，降低未读采样与窗口扫描频率，
+// 避免 FocusWindow 常驻后台时持续占用 CPU；当前正在看的账号保持原采样节奏。
+const USER_IDLE_SLOW_MS: u64 = 300_000;
+
+fn badge_sample_interval(host_live: bool, active_visible: bool, idle_ms: u64) -> Duration {
+    let idle = if idle_ms >= USER_IDLE_SLOW_MS {
+        1500
+    } else {
+        0
+    };
+    let base = if !host_live {
+        1200
+    } else if active_visible {
+        0
+    } else {
+        700
+    };
+    Duration::from_millis(base + idle)
+}
+
+fn scan_interval_ms(host_live: bool, idle_ms: u64) -> u32 {
+    if !host_live || idle_ms >= USER_IDLE_SLOW_MS {
+        4000
+    } else {
+        1800
+    }
+}
+
+unsafe fn user_idle_ms() -> u64 {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if GetLastInputInfo(&mut info) != 0 {
+        GetTickCount64().saturating_sub(info.dwTime as u64)
+    } else {
+        0
+    }
 }
 
 unsafe fn primary_mouse_down() -> bool {
@@ -331,6 +371,14 @@ struct App {
     download_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pending_apply: Option<(updater::ReleaseInfo, std::path::PathBuf)>,
     updating: bool,
+    // 飞书系未读数经 MSAA 读取时的轮询状态（按窗口句柄）。
+    msaa: HashMap<usize, MsaaPoll>,
+}
+
+// available：客户端已确认开放辅助功能树（带启动参数启动）；last：上次请求时间。
+struct MsaaPoll {
+    available: bool,
+    last: Option<Instant>,
 }
 
 thread_local! {
@@ -353,6 +401,7 @@ impl App {
     ) -> Self {
         let dark = settings.dark();
         client::set_pane_theme(dark);
+        client::set_wechat_unread_click(settings.wechat_unread_click != Some(false));
         let collapsed = settings.collapsed;
         let glass = desktop::title_style(host, dark, canvas.is_dcomp_active());
         client::set_pane_glass(glass);
@@ -441,7 +490,72 @@ impl App {
             download_cancel: None,
             pending_apply: None,
             updating: false,
+            msaa: HashMap::new(),
         }
+    }
+
+    // 请求一次飞书系未读数（MSAA）。返回 true 表示该账号已由 MSAA 接管未读检测，不再做像素采样。
+    unsafe fn poll_msaa(&mut self, i: usize, idle_ms: u64, force: bool) -> bool {
+        let (hwnd, pid, generation, pane) = {
+            let Some(c) = self.clients.get(i) else {
+                return false;
+            };
+            let Some(e) = &c.embedded else {
+                return false;
+            };
+            (c.hwnd as usize, c.pid, c.generation, e.pane as usize)
+        };
+        let host_live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
+        let active = self.active_index() == Some(i)
+            && self.clients[i]
+                .embedded
+                .as_ref()
+                .is_some_and(|e| !e.parked);
+        let state = self
+            .msaa
+            .entry(hwnd)
+            .or_insert(MsaaPoll {
+                available: false,
+                last: None,
+            });
+        // 当前正在看的账号保持较快刷新；后台与长时间无输入时降频。
+        let interval = if !state.available {
+            1500
+        } else if active && host_live {
+            600
+        } else if idle_ms >= USER_IDLE_SLOW_MS {
+            3000
+        } else {
+            1500
+        };
+        let now = Instant::now();
+        if !force
+            && state
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(interval))
+        {
+            return state.available;
+        }
+        state.last = Some(now);
+        if self
+            .account_tx
+            .try_send(client::UiaRequest::FeishuUnread {
+                hwnd,
+                pid,
+                generation,
+                pane,
+            })
+            .is_err()
+        {
+            // 队列已满：下一次采样周期再试。
+            state.last = None;
+        }
+        state.available
+    }
+
+    // 飞书系账号是否已由 MSAA 接管未读检测。
+    fn msaa_active(&self, hwnd: usize) -> bool {
+        self.msaa.get(&hwnd).is_some_and(|s| s.available)
     }
 
     fn has_available_update(&self) -> bool {
@@ -1987,6 +2101,8 @@ impl App {
             }
             keep
         });
+        self.msaa
+            .retain(|hwnd, _| self.clients.iter().any(|c| c.hwnd as usize == *hwnd));
         let reattach = std::mem::take(&mut self.pending_reattach);
         let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
         // 首次扫描只处理启动策略（首启统一接入 / --startup 接入 / 更新后精确恢复），
@@ -2452,6 +2568,17 @@ impl App {
         let mut clear_close_toast = false;
         let mut detached_closed = Vec::new();
         let active_idx = self.active_index();
+        let idle_ms = user_idle_ms();
+        // 飞书系未读数优先经 MSAA 读取（后台、托盘里同样有效）：先统一发起请求。
+        let mut msaa_taken = vec![false; self.clients.len()];
+        for i in 0..self.clients.len() {
+            if self.clients[i].kind == Kind::Feishu
+                && self.clients[i].embedded.is_some()
+                && self.clients[i].valid()
+            {
+                msaa_taken[i] = self.poll_msaa(i, idle_ms, false);
+            }
+        }
         for (i, c) in self.clients.iter_mut().enumerate() {
             if c.embedded.is_none() || !c.valid() {
                 continue;
@@ -2481,11 +2608,16 @@ impl App {
             let now = Instant::now();
             let is_chromium = c.kind.chromium();
             let is_parked = c.parked();
-            // 飞书系（润工作 / 飞书 / Lark）禁止向运行中的客户端调用 PrintWindow：
-            // 只在当前账号、宿主可见且未停靠时用屏幕 BitBlt 采样。停靠/托盘/被遮挡期间
-            // 不入队、不改写未读数，保留上一次结果，恢复可见后由快速补采立即刷新。
-            if c.kind == Kind::Feishu && !(active_idx == Some(i) && host_live && !is_parked) {
-                continue;
+            if c.kind == Kind::Feishu {
+                // 飞书系绝不调用 PrintWindow。MSAA 可用时后台也能读到未读数，不再截图；
+                // 尚未确认可用时保持原策略：仅在当前账号、宿主可见且未停靠时用屏幕 BitBlt 采样，
+                // 停靠/托盘/被遮挡期间保留上一次结果。
+                if msaa_taken[i] {
+                    continue;
+                }
+                if !(active_idx == Some(i) && host_live && !is_parked) {
+                    continue;
+                }
             }
             // 用户正在与当前活跃前台窗口交互的静默期内（微信 250ms / Chromium 350ms）跳过其采样，后台窗口照常采样。
             if active_idx == Some(i)
@@ -2498,13 +2630,21 @@ impl App {
                 continue;
             }
             let Some(e) = &mut c.embedded else { continue };
+            let min_interval = badge_sample_interval(
+                host_live,
+                active_idx == Some(i) && !is_parked,
+                idle_ms,
+            );
             if should_skip_badge_sample(
                 c.kind,
                 is_parked,
                 now,
                 self.switch_quiet_at,
                 e.last_badge_sample,
-            ) {
+            ) || e
+                .last_badge_sample
+                .is_some_and(|last| now.saturating_duration_since(last) < min_interval)
+            {
                 continue;
             }
             self.sampler.send(badge::Request {
@@ -2550,6 +2690,18 @@ impl App {
         if !c.valid() || c.parked() || c.hidden_by_close() {
             return;
         }
+        // 已由 MSAA 接管的飞书系账号：切号、恢复、点击后立即补读一次，不走像素补采。
+        if c.kind == Kind::Feishu && self.msaa_active(c.hwnd as usize) {
+            if let Some(e) = &c.embedded {
+                let _ = self.account_tx.try_send(client::UiaRequest::FeishuUnread {
+                    hwnd: c.hwnd as usize,
+                    pid: c.pid,
+                    generation: c.generation,
+                    pane: e.pane as usize,
+                });
+            }
+            return;
+        }
         if c.kind != Kind::Feishu && !c.unread() {
             return;
         }
@@ -2571,6 +2723,12 @@ impl App {
         let Some(i) = self.active_index() else {
             return;
         };
+        // 飞书系未读已由 MSAA 提供时，像素补采不再参与，避免两路结果交替造成闪烁。
+        if self.clients[i].kind == Kind::Feishu
+            && self.msaa_active(self.clients[i].hwnd as usize)
+        {
+            return;
+        }
         let now = Instant::now();
         let c = &mut self.clients[i];
         let is_chromium = c.kind.chromium();
@@ -4057,6 +4215,13 @@ impl App {
             }
             WM_TIMER if wp == SCAN_TIMER => {
                 self.scan();
+                let host_live = IsWindowVisible(w) != 0 && IsIconic(w) == 0;
+                SetTimer(
+                    w,
+                    SCAN_TIMER,
+                    scan_interval_ms(host_live, user_idle_ms()),
+                    None,
+                );
             }
             WM_TIMER if wp == BADGE_TIMER => {
                 self.expire_toast_if_due();
@@ -4168,6 +4333,12 @@ impl App {
             badge::RESULT_READY => {
                 let mut changed = false;
                 while let Ok(res) = self.badge_rx.try_recv() {
+                    if res.accessibility {
+                        // 客户端已开放辅助功能树：此后飞书系未读完全由 MSAA 提供，不再截图。
+                        if let Some(state) = self.msaa.get_mut(&res.hwnd) {
+                            state.available = true;
+                        }
+                    }
                     if let Some(c) = self.clients.iter_mut().find(|c| {
                         c.kind == res.kind
                             && c.hwnd as usize == res.hwnd
@@ -5700,13 +5871,13 @@ unsafe fn run() {
         alert(null_mut(), "Direct2D 初始化失败。");
         return;
     };
-    let settings = Settings::load().unwrap_or_else(|e| {
-        alert(
-            null_mut(),
-            &format!("无法加载配置，暂时使用默认设置。\n{e}"),
-        );
-        Settings::default()
-    });
+    let settings = match Settings::load() {
+        desktop::LoadOutcome::Loaded(settings) => settings,
+        desktop::LoadOutcome::Notice(settings, notice) => {
+            alert(null_mut(), &notice);
+            settings
+        }
+    };
     let module = GetModuleHandleW(null());
     let wc = WNDCLASSW {
         style: CS_DBLCLKS,
@@ -6157,6 +6328,31 @@ fn badge_sample_quiet_period_and_qq_parked_throttle() {
         switch_at,
         Some(after_quiet)
     ));
+}
+
+#[test]
+fn background_sampling_slows_down_when_hidden_or_idle() {
+    // 当前正在看的账号保持 450ms 轮询节奏；后台账号、收进托盘、用户长时间无输入时逐级降频。
+    assert_eq!(badge_sample_interval(true, true, 0), Duration::from_millis(0));
+    assert_eq!(
+        badge_sample_interval(true, false, 0),
+        Duration::from_millis(700)
+    );
+    assert_eq!(
+        badge_sample_interval(false, true, 0),
+        Duration::from_millis(1200)
+    );
+    assert_eq!(
+        badge_sample_interval(true, true, USER_IDLE_SLOW_MS),
+        Duration::from_millis(1500)
+    );
+    assert_eq!(
+        badge_sample_interval(false, false, USER_IDLE_SLOW_MS - 1),
+        Duration::from_millis(1200)
+    );
+    assert_eq!(scan_interval_ms(true, 0), 1800);
+    assert_eq!(scan_interval_ms(false, 0), 4000);
+    assert_eq!(scan_interval_ms(true, USER_IDLE_SLOW_MS), 4000);
 }
 
 #[test]

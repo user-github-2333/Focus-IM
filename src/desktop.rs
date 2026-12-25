@@ -301,6 +301,10 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
     pub scenarios: Option<Vec<Scenario>>,
+    // 微信「直达未读会话」通过系统输入队列真实点击会话项；设为 false 可关闭。
+    pub wechat_unread_click: Option<bool>,
+    // 用户在设置里选择的程序新位置：下次启动时把程序与配置移动过去。
+    pub pending_move: Option<String>,
 }
 
 impl Default for Settings {
@@ -316,6 +320,8 @@ impl Default for Settings {
             auto_attach_authorized: None,
             auto_check_update: true,
             scenarios: Some(default_scenarios()),
+            wechat_unread_click: None,
+            pending_move: None,
         }
     }
 }
@@ -337,6 +343,19 @@ fn file() -> io::Result<PathBuf> {
     Ok(std::env::current_exe()?.with_extension("json"))
 }
 
+// 配置加载结果：Loaded 表示一切正常；Notice 表示已尽力恢复，但需要把原因告诉用户。
+pub enum LoadOutcome {
+    Loaded(Settings),
+    Notice(Settings, String),
+}
+
+fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut f = fs::File::create(path)?;
+    f.write_all(data)?;
+    f.sync_all()
+}
+
 impl Settings {
     pub fn auto_attach_enabled(&self) -> bool {
         self.auto_attach_authorized != Some(false)
@@ -356,24 +375,97 @@ impl Settings {
         }
         self.scenarios.as_mut().unwrap()
     }
-    pub fn load() -> io::Result<Self> {
-        match fs::read(file()?) {
-            Ok(bytes) => {
-                let mut settings: Self = serde_json::from_slice(&bytes)?;
-                if settings.scenarios.is_none() {
-                    settings.scenarios = Some(default_scenarios());
-                }
-                Ok(settings)
+    fn decode(bytes: &[u8]) -> serde::Result<Self> {
+        let mut settings: Self = serde_json::from_slice(bytes)?;
+        if settings.scenarios.is_none() {
+            settings.scenarios = Some(default_scenarios());
+        }
+        Ok(settings)
+    }
+
+    // 配置损坏时的处理顺序：先把原文件改名保留，再尝试上一代备份，最后才退回默认设置。
+    // 绝不在原文件仍损坏时继续运行，否则下一次保存会把它永久覆盖。
+    fn recover(path: &Path, reason: &str) -> LoadOutcome {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut kept = String::new();
+        for attempt in 0..64u32 {
+            let ext = if attempt == 0 {
+                format!("json.corrupt-{stamp}")
+            } else {
+                format!("json.corrupt-{stamp}-{attempt}")
+            };
+            let preserved = path.with_extension(ext);
+            if fs::rename(path, &preserved).is_ok() {
+                let shown = preserved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("备份文件");
+                kept = format!("，损坏的原文件已保留为 {shown}");
+                break;
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err),
+        }
+        let bak = path.with_extension("json.bak");
+        if let Some(settings) = fs::read(&bak).ok().and_then(|b| Self::decode(&b).ok()) {
+            LoadOutcome::Notice(
+                settings,
+                format!("配置文件损坏（{reason}），已从上一版备份恢复{kept}。"),
+            )
+        } else {
+            LoadOutcome::Notice(
+                Self::default(),
+                format!("配置文件损坏（{reason}），暂时使用默认设置{kept}。"),
+            )
         }
     }
-    pub fn save(&self) -> io::Result<()> {
-        let path = file()?;
+
+    pub fn load_from(path: &Path) -> LoadOutcome {
+        match fs::read(path) {
+            Ok(bytes) => match Self::decode(&bytes) {
+                Ok(settings) => LoadOutcome::Loaded(settings),
+                Err(e) => Self::recover(path, &e.to_string()),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                LoadOutcome::Loaded(Self::default())
+            }
+            Err(err) => LoadOutcome::Notice(
+                Self::default(),
+                format!("无法读取配置文件，暂时使用默认设置：{err}"),
+            ),
+        }
+    }
+
+    pub fn load() -> LoadOutcome {
+        match file() {
+            Ok(path) => Self::load_from(&path),
+            Err(err) => LoadOutcome::Notice(
+                Self::default(),
+                format!("无法确定配置文件位置：{err}"),
+            ),
+        }
+    }
+
+    // 写入前把上一版内容留作 .bak；先完整落盘再替换，避免断电后留下半截文件。
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        let data = serde_json::to_vec_pretty(self)?;
+        if let Ok(old) = fs::read(path) {
+            if old != data {
+                let bak_tmp = path.with_extension("json.bak.tmp");
+                let bak = path.with_extension("json.bak");
+                if fs::write(&bak_tmp, &old).is_ok() {
+                    let _ = fs::rename(&bak_tmp, &bak);
+                }
+            }
+        }
         let temp = path.with_extension("json.tmp");
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
+        write_synced(&temp, &data)?;
         fs::rename(temp, path)
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        self.save_to(&file()?)
     }
     // 把旧版 feishu:account: 键上的备注/标识偏好/排序迁移到品牌账号键（如 rwork:account:）。
     pub fn migrate_account_aliases(&mut self, c: &client::Client) -> bool {
@@ -891,17 +983,21 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<Option<&'static str>>
         }));
     }
     let label = kind.label_for_path(&path);
-    std::process::Command::new(&path)
-        .current_dir(path.parent().unwrap())
-        .spawn()?;
+    spawn_client_path(kind, &path)?;
     Ok(Some(label))
 }
 
-fn spawn_client_path(path: &Path) -> io::Result<()> {
-    std::process::Command::new(path)
-        .current_dir(path.parent().unwrap_or_else(|| Path::new(".")))
-        .spawn()
-        .map(|_| ())
+// 润工作等 Chromium 类客户端带此参数启动后会开放辅助功能树，
+// FocusWindow 才能在后台（托盘、屏幕外）经 MSAA 读取「消息」未读数，无需截图或 PrintWindow。
+pub const FEISHU_ACCESSIBILITY_SWITCH: &str = "--force-renderer-accessibility";
+
+fn spawn_client_path(kind: Kind, path: &Path) -> io::Result<()> {
+    let mut command = std::process::Command::new(path);
+    command.current_dir(path.parent().unwrap_or_else(|| Path::new(".")));
+    if kind == Kind::Feishu {
+        command.arg(FEISHU_ACCESSIBILITY_SWITCH);
+    }
+    command.spawn().map(|_| ())
 }
 
 pub struct ScenarioLaunchResult {
@@ -951,7 +1047,7 @@ pub unsafe fn launch_scenario(host: HWND, scenario: &Scenario) -> ScenarioLaunch
                 // 给微信/QQ 的原生多开互斥留出一点错峰时间。
                 std::thread::sleep(Duration::from_millis(260));
             }
-            match spawn_client_path(&path) {
+            match spawn_client_path(kind, &path) {
                 Ok(()) => launched += 1,
                 Err(e) => {
                     errors.push(format!("启动{label}失败：{e}"));
@@ -1951,6 +2047,62 @@ fn settings_scenarios_backward_compatible_and_round_trip() {
     let last = round.scenarios().pop().unwrap();
     assert_eq!(last.name, "多开");
     assert_eq!((last.wechat, last.qq, last.feishu, last.dingtalk), (3, 2, 1, 1));
+}
+
+#[test]
+fn corrupt_config_is_preserved_and_recovered_from_backup() {
+    let dir = std::env::temp_dir().join(format!("focuswindow-cfg-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("FocusWindow.json");
+    let names = || -> Vec<String> {
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect()
+    };
+    let mut first = Settings::default();
+    first.theme = 7;
+    first.save_to(&path).unwrap();
+    let mut second = Settings::default();
+    second.theme = 9;
+    second.save_to(&path).unwrap();
+    // 内容有变化的保存会把上一版留作 .bak。
+    let bak = Settings::decode(&fs::read(dir.join("FocusWindow.json.bak")).unwrap()).unwrap();
+    assert_eq!(bak.theme, 7);
+    assert!(matches!(
+        Settings::load_from(&path),
+        LoadOutcome::Loaded(ref s) if s.theme == 9
+    ));
+
+    // 配置损坏：原文件被改名保留，并从 .bak 恢复上一版内容。
+    fs::write(&path, b"{ this is not json").unwrap();
+    let LoadOutcome::Notice(settings, notice) = Settings::load_from(&path) else {
+        panic!("expected a notice for corrupt config");
+    };
+    assert_eq!(settings.theme, 7);
+    assert!(notice.contains("备份"), "{notice}");
+    assert!(!path.exists(), "corrupt file must not stay in place");
+    assert_eq!(names().iter().filter(|n| n.contains("corrupt")).count(), 1);
+
+    // 没有可用备份时退回默认设置，同样保留损坏文件而不是覆盖它。
+    let _ = fs::remove_file(dir.join("FocusWindow.json.bak"));
+    fs::write(&path, b"still not json").unwrap();
+    let LoadOutcome::Notice(settings, notice) = Settings::load_from(&path) else {
+        panic!("expected a notice for corrupt config");
+    };
+    assert_eq!(settings.theme, 0);
+    assert!(notice.contains("默认设置"), "{notice}");
+    assert_eq!(names().iter().filter(|n| n.contains("corrupt")).count(), 2);
+
+    // 首次运行没有配置文件时静默使用默认值，首次保存不产生备份。
+    let fresh = dir.join("fresh").join("FocusWindow.json");
+    fs::create_dir_all(fresh.parent().unwrap()).unwrap();
+    assert!(matches!(Settings::load_from(&fresh), LoadOutcome::Loaded(_)));
+    Settings::default().save_to(&fresh).unwrap();
+    assert!(!fresh.with_extension("json.bak").exists());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

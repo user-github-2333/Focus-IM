@@ -29,6 +29,9 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static FOCUS_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 static PANE_DARK: AtomicBool = AtomicBool::new(false);
+// 微信 4.x 的 UIA 选择是空实现，「直达未读会话」只能真实点击会话项；
+// 配置里写 "wechat_unread_click": false 可关闭（见 README）。
+static WECHAT_UNREAD_CLICK: AtomicBool = AtomicBool::new(true);
 static PANE_GLASS: AtomicBool = AtomicBool::new(false);
 static PANE_MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static PANE_CLIENT_DRAG: AtomicBool = AtomicBool::new(false);
@@ -142,6 +145,10 @@ fn sleep_until_cancel(total_ms: u64, cancel_gen: u64) -> bool {
 
 pub fn set_pane_theme(dark: bool) {
     PANE_DARK.store(dark, Ordering::Relaxed);
+}
+
+pub fn set_wechat_unread_click(enabled: bool) {
+    WECHAT_UNREAD_CLICK.store(enabled, Ordering::Relaxed);
 }
 
 pub fn set_pane_glass(enabled: bool) {
@@ -3348,6 +3355,13 @@ pub enum UiaRequest {
         pane: usize,
         after_current: bool,
     },
+    // 飞书系未读数：经 MSAA 读取「消息」图标上的角标，窗口在屏幕外时同样有效。
+    FeishuUnread {
+        hwnd: usize,
+        pid: u32,
+        generation: u64,
+        pane: usize,
+    },
 }
 
 pub struct AccountResult {
@@ -4839,6 +4853,57 @@ unsafe fn post_client_click(
     action.ok
 }
 
+// 微信 4.x 的 UIA Invoke/Select 对外返回 S_OK 却不切换会话，只能真实点击会话项。
+// 这里走系统输入队列（SendInput），而不是投递合成的按键消息：按键状态、窗口捕获与激活
+// 流程和用户亲手点击完全一致，Qt 会话列表不会残留“按住 / 拖动”状态（合成消息会导致
+// 该账号的会话列表既不能滚动也点不动）。点击后把光标放回原处。
+unsafe fn send_real_click(scope: ClickScope, br: windows::Win32::Foundation::RECT, cancel_gen: u64) -> bool {
+    if !WECHAT_UNREAD_CLICK.load(Ordering::Relaxed)
+        || !focus_gen_active(cancel_gen)
+        || br.right <= br.left
+        || br.bottom <= br.top
+        || GetForegroundWindow() != scope.host
+        || !is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid)
+    {
+        return false;
+    }
+    let (x, y) = ((br.left + br.right) / 2, (br.top + br.bottom) / 2);
+    // 目标点必须落在客户端窗口自身或其子窗口上，没有被宿主或其它窗口盖住。
+    let hit = WindowFromPoint(POINT { x, y });
+    if hit.is_null() || !(hit == scope.hwnd || IsChild(scope.hwnd, hit) != 0) {
+        return false;
+    }
+    let mut saved = POINT::default();
+    if GetCursorPos(&mut saved) == 0 || SetCursorPos(x, y) == 0 {
+        return false;
+    }
+    let mouse = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let down = mouse(MOUSEEVENTF_LEFTDOWN);
+    let pressed = SendInput(1, &down, size_of::<INPUT>() as i32) == 1;
+    // 无论中途是否被取消，按键一旦按下就必须补一个抬起，绝不把列表留在按住状态。
+    let held = pressed && sleep_until_cancel(18, cancel_gen);
+    let up = mouse(MOUSEEVENTF_LEFTUP);
+    let released = SendInput(1, &up, size_of::<INPUT>() as i32) == 1;
+    // 光标仍停在点击点时才还原；用户此刻正在移动鼠标则不打扰。
+    let mut now = POINT::default();
+    if GetCursorPos(&mut now) != 0 && now.x == x && now.y == y {
+        let _ = SetCursorPos(saved.x, saved.y);
+    }
+    pressed && held && released && focus_gen_active(cancel_gen)
+}
+
 unsafe fn activate_uia_element(
     scope: ClickScope,
     kind: Kind,
@@ -4894,8 +4959,11 @@ unsafe fn activate_uia_element(
                         return true;
                     }
                 }
-                // 绝不对真实微信投递合成坐标点击：Qt 会话列表会残留按压/滚动状态，
-                // 表现为该账号的会话列表既不能滚动也点不动。只保留无副作用的 UIA 调用。
+                // UIA 调用在真实微信 4.x 上不生效：改走系统输入队列的真实点击。
+                // 合成按键消息会让 Qt 会话列表残留按压 / 滚动状态，这里不再使用。
+                if let Ok(br) = el.CurrentBoundingRectangle() {
+                    return send_real_click(scope, br, cancel_gen);
+                }
             }
             return true;
         }
@@ -4917,9 +4985,13 @@ unsafe fn activate_uia_element(
     if !focus_gen_active(cancel_gen) {
         return false;
     }
-    // 微信只走 UIA 选择/默认动作，不再投递合成点击（见上）。
-    if kind != Kind::WeChat {
-        if let Ok(br) = el.CurrentBoundingRectangle() {
+    // 微信（UIA 不可用或未生效时）用系统输入队列的真实点击；其它客户端保留坐标点击消息。
+    if let Ok(br) = el.CurrentBoundingRectangle() {
+        if kind == Kind::WeChat {
+            if send_real_click(scope, br, cancel_gen) {
+                return true;
+            }
+        } else {
             let click_target = if kind.chromium() {
                 let sub =
                     FindWindowExW(hwnd, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null());
@@ -5710,6 +5782,9 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
         let mut templates: Option<badge::Templates> = None;
         let mut last_focused: std::collections::HashMap<(usize, u64), usize> =
             std::collections::HashMap::new();
+        // 每个飞书系窗口一个 MSAA 读取器；接口指针只在本线程使用。
+        let mut msaa_readers: std::collections::HashMap<usize, msaa::Reader> =
+            std::collections::HashMap::new();
         while let Ok(job) = rx.recv() {
             match job {
                 UiaRequest::ProbeAccount {
@@ -5814,6 +5889,33 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                                 PostMessageW(owner as _, NEXT_UNREAD_MISS, hwnd, generation as isize);
                             }
                         }
+                    }
+                }
+                UiaRequest::FeishuUnread {
+                    hwnd,
+                    pid,
+                    generation,
+                    pane,
+                } => {
+                    let mut cur_pid = 0;
+                    if GetWindowThreadProcessId(hwnd as HWND, &mut cur_pid) == 0 || cur_pid != pid {
+                        msaa_readers.remove(&hwnd);
+                        continue;
+                    }
+                    let reader = msaa_readers
+                        .entry(hwnd)
+                        .or_insert_with(|| msaa::Reader::new(hwnd));
+                    // 读不到（接口未开放或页面切换）时不投递，宿主保留上一次未读结果。
+                    if let Some(badge) = reader.read() {
+                        badge::deliver(badge::SampleResult {
+                            kind: Kind::Feishu,
+                            hwnd,
+                            pid,
+                            pane,
+                            generation,
+                            badge,
+                            accessibility: true,
+                        });
                     }
                 }
             }

@@ -262,6 +262,23 @@ pub struct SampleResult {
     pub pane: usize,
     pub generation: u64,
     pub badge: Badge,
+    // true 表示来自辅助功能接口（MSAA）而非像素采样；宿主据此切换飞书系的后台检测方式。
+    pub accessibility: bool,
+}
+
+// 采样结果通道的共享投递口：像素采样线程与账号识别线程（MSAA 读未读数）都经此送到宿主。
+static RESULT_TX: Mutex<Option<(mpsc::Sender<SampleResult>, usize)>> = Mutex::new(None);
+
+pub fn deliver(result: SampleResult) {
+    if let Ok(guard) = RESULT_TX.lock() {
+        if let Some((tx, owner)) = guard.as_ref() {
+            if tx.send(result).is_ok() {
+                unsafe {
+                    PostMessageW(*owner as HWND, RESULT_READY, 0, 0);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -530,6 +547,9 @@ pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
     let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
     let worker_shared = Arc::clone(&shared);
     let (out_tx, out_rx) = mpsc::channel::<SampleResult>();
+    if let Ok(mut guard) = RESULT_TX.lock() {
+        *guard = Some((out_tx.clone(), owner));
+    }
     std::thread::spawn(move || {
         let templates = unsafe { Templates::build() };
         let (lock, cvar) = &*worker_shared;
@@ -575,6 +595,7 @@ pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
                                 pane: job.pane,
                                 generation: job.generation,
                                 badge,
+                                accessibility: false,
                             })
                             .is_ok()
                         {
