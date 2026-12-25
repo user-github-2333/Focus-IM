@@ -4153,11 +4153,17 @@ impl App {
             WM_ENTERSIZEMOVE => {
                 self.resizing = true;
                 badge::set_paused(true);
+                for c in &self.clients {
+                    c.clear_close_hover();
+                }
                 KillTimer(w, FIT_TIMER);
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
+                for c in &self.clients {
+                    c.clear_close_hover();
+                }
                 if GetFocus() != w {
                     SetFocus(w);
                 }
@@ -4178,12 +4184,18 @@ impl App {
                 }
             }
             WM_MOVE if !self.resizing && self.client_drag.is_none() && IsIconic(w) == 0 => {
+                for c in &self.clients {
+                    c.refresh_close_hover();
+                }
                 self.sync_client_positions();
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
+                for c in &self.clients {
+                    c.clear_close_hover();
+                }
                 SetTimer(w, PARK_TIMER, 220, None);
                 return None;
             }

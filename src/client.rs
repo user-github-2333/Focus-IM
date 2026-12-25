@@ -178,9 +178,18 @@ unsafe fn fill_pane_bg(w: HWND, dc: HDC, r: &RECT) {
 const WECHAT_CLOSE_BTN_W_DIP: i32 = 44;
 const WECHAT_CLOSE_BTN_H_DIP: i32 = 40;
 const OVERLAY_CLASS: *const u16 = w!("FocusWindow.CloseOverlay");
+const CLOSE_HOVER_CLASS: *const u16 = w!("FocusWindow.CloseHover");
 const OVERLAY_HOST_PROP: *const u16 = w!("FocusWindow.CloseOverlayHost");
 const OVERLAY_LAYERED_PROP: *const u16 = w!("FocusWindow.CloseOverlayLayered");
 const OVERLAY_HOVER_PROP: *const u16 = w!("FocusWindow.CloseOverlayHover");
+const OVERLAY_POPUP_PROP: *const u16 = w!("FocusWindow.CloseOverlayPopup");
+const CLOSE_CHIP_W_DIP: f32 = 30.0;
+const CLOSE_CHIP_H_DIP: f32 = 26.0;
+const CLOSE_CHIP_RADIUS_DIP: f32 = 8.0;
+const CLOSE_GLYPH_HALF_DIP: f32 = 4.2;
+const CLOSE_GLYPH_STROKE_DIP: f32 = 0.72;
+const CLOSE_COLOR_HOVER: [u8; 3] = [0xC4, 0x2B, 0x1C];
+const CLOSE_COLOR_PRESSED: [u8; 3] = [0xA0, 0x20, 0x14];
 const EDGE_OVERLAY_CLASS: *const u16 = w!("FocusWindow.EdgeOverlay");
 const EDGE_BORDER_DIP: i32 = 6;
 const EDGE_CORNER_DIP: i32 = 12;
@@ -288,46 +297,242 @@ unsafe fn paint_close_overlay_fallback(w: HWND, dc: HDC) {
     DeleteObject(pen as _);
 }
 
-// 悬停时把近透明覆盖层切成不透明红色关闭按钮，避免原生 × 的悬停反馈被覆盖层吞掉。
-unsafe fn paint_close_overlay_hover(w: HWND, dc: HDC) {
+fn close_hover_rounded_sdf(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    hw: f32,
+    hh: f32,
+    radius: f32,
+) -> f32 {
+    let r = radius.min(hw).min(hh);
+    let qx = (px - cx).abs() - (hw - r);
+    let qy = (py - cy).abs() - (hh - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn close_hover_segment_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (vx, vy) = (bx - ax, by - ay);
+    let (wx, wy) = (px - ax, py - ay);
+    let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+    (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+}
+
+// 预乘 alpha 的 BGRA 像素：紧凑圆角红底 + 抗锯齿白色 ×，供顶层透明弹出层使用。
+fn close_hover_pixels(
+    width: i32,
+    height: i32,
+    radius: f32,
+    glyph: f32,
+    stroke: f32,
+    pressed: bool,
+) -> Vec<u8> {
+    let (w, h) = (width.max(1) as usize, height.max(1) as usize);
+    let mut out = vec![0u8; w * h * 4];
+    let bg = if pressed {
+        CLOSE_COLOR_PRESSED
+    } else {
+        CLOSE_COLOR_HOVER
+    };
+    let hw = w as f32 * 0.5;
+    let hh = h as f32 * 0.5;
+    let (cx, cy) = (hw, hh);
+    for y in 0..h {
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let alpha =
+                (0.5 - close_hover_rounded_sdf(px, py, cx, cy, hw, hh, radius)).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let d = close_hover_segment_dist(
+                px,
+                py,
+                cx - glyph,
+                cy - glyph,
+                cx + glyph,
+                cy + glyph,
+            )
+            .min(close_hover_segment_dist(
+                px,
+                py,
+                cx + glyph,
+                cy - glyph,
+                cx - glyph,
+                cy + glyph,
+            ));
+            let glyph_a = (stroke + 0.5 - d).clamp(0.0, 1.0);
+            let p = (y * w + x) * 4;
+            for (channel, dst) in [(0usize, 2usize), (1, 1), (2, 0)] {
+                let base = bg[channel] as f32;
+                let value = (base * (1.0 - glyph_a) + 255.0 * glyph_a) * alpha;
+                out[p + dst] = value.round().clamp(0.0, 255.0) as u8;
+            }
+            out[p + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+unsafe fn ensure_close_hover_class() -> *const u16 {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        let wc = WNDCLASSW {
+            hInstance: GetModuleHandleW(null()),
+            lpfnWndProc: Some(DefWindowProcW),
+            lpszClassName: CLOSE_HOVER_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+    });
+    CLOSE_HOVER_CLASS
+}
+
+// 子窗不支持 UpdateLayeredWindow 的逐像素透明，悬停视觉改由无激活、可穿透的顶层弹出层承载，
+// 下面的覆盖子窗始终保留完整点击热区。
+unsafe fn create_close_hover_popup(overlay: HWND, host: HWND) -> HWND {
+    let popup = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        ensure_close_hover_class(),
+        null(),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        host,
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if !popup.is_null() {
+        SetPropW(overlay, OVERLAY_POPUP_PROP, popup as HANDLE);
+    }
+    popup
+}
+
+unsafe fn hide_close_hover_popup(overlay: HWND) {
+    let popup = GetPropW(overlay, OVERLAY_POPUP_PROP) as HWND;
+    if !popup.is_null() && IsWindow(popup) != 0 && IsWindowVisible(popup) != 0 {
+        ShowWindow(popup, SW_HIDE);
+    }
+}
+
+unsafe fn show_close_hover_popup(overlay: HWND, pressed: bool) {
+    let popup = GetPropW(overlay, OVERLAY_POPUP_PROP) as HWND;
+    if popup.is_null() || IsWindow(popup) == 0 {
+        return;
+    }
+    let mut wr = RECT::default();
+    if GetWindowRect(overlay, &mut wr) == 0 {
+        return;
+    }
+    let (ow, oh) = (wr.right - wr.left, wr.bottom - wr.top);
+    if ow <= 0 || oh <= 0 {
+        return;
+    }
+    let dpi = GetDpiForWindow(overlay).max(96) as f32 / 96.0;
+    let cw = (CLOSE_CHIP_W_DIP * dpi).round().max(16.0) as i32;
+    let ch = (CLOSE_CHIP_H_DIP * dpi).round().max(14.0) as i32;
+    let pixels = close_hover_pixels(
+        cw,
+        ch,
+        CLOSE_CHIP_RADIUS_DIP * dpi,
+        CLOSE_GLYPH_HALF_DIP * dpi,
+        CLOSE_GLYPH_STROKE_DIP * dpi,
+        pressed,
+    );
+    let mem_dc = CreateCompatibleDC(null_mut());
+    if mem_dc.is_null() {
+        return;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: cw,
+            biHeight: -ch,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if dib.is_null() || bits.is_null() {
+        DeleteDC(mem_dc);
+        return;
+    }
+    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+    let old = SelectObject(mem_dc, dib as _);
+    let dst = POINT {
+        x: wr.left + (ow - cw) / 2,
+        y: wr.top + (oh - ch) / 2,
+    };
+    let size = SIZE { cx: cw, cy: ch };
+    let src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let ok = UpdateLayeredWindow(
+        popup,
+        null_mut(),
+        &dst,
+        &size,
+        mem_dc,
+        &src,
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
+    if ok != 0 && IsWindowVisible(popup) == 0 {
+        ShowWindow(popup, SW_SHOWNOACTIVATE);
+    }
+    SelectObject(mem_dc, old);
+    DeleteObject(dib as _);
+    DeleteDC(mem_dc);
+}
+
+// 非分层回退：先铺底，再在中央画紧凑圆角关闭按钮（GDI 无抗锯齿）。
+unsafe fn paint_close_overlay_hover(w: HWND, dc: HDC, pressed: bool) {
+    paint_close_overlay_fallback(w, dc);
     let mut r = RECT::default();
     GetClientRect(w, &mut r);
     if r.right <= 0 || r.bottom <= 0 {
         return;
     }
-    let bg = CreateSolidBrush(ui::colorref(0xE81123));
-    FillRect(dc, &r, bg);
-    DeleteObject(bg as _);
-    let pen = CreatePen(PS_SOLID, 2, ui::colorref(0xFFFFFF));
-    let old = SelectObject(dc, pen as _);
+    let scale = GetDpiForWindow(w).max(96) as f32 / 96.0;
+    let cw = (CLOSE_CHIP_W_DIP * scale).round().max(16.0) as i32;
+    let ch = (CLOSE_CHIP_H_DIP * scale).round().max(14.0) as i32;
+    let radius = (CLOSE_CHIP_RADIUS_DIP * scale).round().max(2.0) as i32;
+    let x = (r.left + r.right - cw) / 2;
+    let y = (r.top + r.bottom - ch) / 2;
+    let bg = if pressed { 0xA02014 } else { 0xC42B1C };
+    let brush = CreateSolidBrush(ui::colorref(bg));
+    let old_brush = SelectObject(dc, brush as _);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, x, y, x + cw, y + ch, radius * 2, radius * 2);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(brush as _);
     let cx = (r.left + r.right) / 2;
     let cy = (r.top + r.bottom) / 2;
-    let d = (r.bottom.min(r.right) / 7).clamp(4, 7);
-    MoveToEx(dc, cx - d, cy - d, null_mut());
-    LineTo(dc, cx + d, cy + d);
-    MoveToEx(dc, cx + d, cy - d, null_mut());
-    LineTo(dc, cx - d, cy + d);
+    let g = (CLOSE_GLYPH_HALF_DIP * scale).round() as i32;
+    let stroke = (CLOSE_GLYPH_STROKE_DIP * scale * 2.0).round().max(1.0) as i32;
+    let pen = CreatePen(PS_SOLID, stroke, ui::colorref(0xFFFFFF));
+    let old = SelectObject(dc, pen as _);
+    MoveToEx(dc, cx - g, cy - g, null_mut());
+    LineTo(dc, cx + g, cy + g);
+    MoveToEx(dc, cx + g, cy - g, null_mut());
+    LineTo(dc, cx - g, cy + g);
     SelectObject(dc, old);
     DeleteObject(pen as _);
-}
-
-unsafe fn set_close_overlay_hover(w: HWND, hover: bool) {
-    let active = !GetPropW(w, OVERLAY_HOVER_PROP).is_null();
-    if active == hover {
-        return;
-    }
-    if hover {
-        SetPropW(w, OVERLAY_HOVER_PROP, 1 as HANDLE);
-    } else {
-        RemovePropW(w, OVERLAY_HOVER_PROP);
-    }
-    // 有 DWM 时平时保持 alpha=1 透出原生 ×，悬停时切到 alpha=255 显示红色关闭按钮；
-    // 无 DWM 的隔离桌面回退普通子窗，只重绘自绘按钮。
-    if !GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
-        let alpha = if hover { 255 } else { 1 };
-        SetLayeredWindowAttributes(w, 0, alpha, LWA_ALPHA);
-    }
-    InvalidateRect(w, null(), 0);
 }
 
 unsafe fn size_close_overlay_region(w: HWND, width: i32, height: i32) {
@@ -344,18 +549,50 @@ unsafe fn size_close_overlay_region(w: HWND, width: i32, height: i32) {
     }
 }
 
+unsafe fn close_overlay_state(w: HWND) -> u8 {
+    GetPropW(w, OVERLAY_HOVER_PROP) as usize as u8
+}
+
+unsafe fn reset_close_overlay_hover(w: HWND) {
+    set_close_overlay_state(w, 0);
+    hide_close_hover_popup(w);
+}
+
+unsafe fn set_close_overlay_state(w: HWND, state: u8) {
+    let old = close_overlay_state(w);
+    if old == state {
+        return;
+    }
+    if state == 0 {
+        RemovePropW(w, OVERLAY_HOVER_PROP);
+    } else {
+        SetPropW(w, OVERLAY_HOVER_PROP, state as usize as HANDLE);
+    }
+    if !GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
+        if state == 0 {
+            hide_close_hover_popup(w);
+        } else {
+            show_close_hover_popup(w, state >= 2);
+        }
+    } else {
+        InvalidateRect(w, null(), 0);
+    }
+}
+
 unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            let hover = !GetPropW(w, OVERLAY_HOVER_PROP).is_null();
-            if hover {
-                paint_close_overlay_hover(w, dc);
-            } else if GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
-                // 无 DWM 的隔离桌面回退自绘匹配 ×。
-                paint_close_overlay_fallback(w, dc);
+            if GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
+                let state = close_overlay_state(w);
+                if state > 0 {
+                    paint_close_overlay_hover(w, dc, state >= 2);
+                } else {
+                    // 无 DWM 的隔离桌面回退自绘匹配 ×。
+                    paint_close_overlay_fallback(w, dc);
+                }
             }
             EndPaint(w, &ps);
             0
@@ -364,10 +601,23 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
             let width = (lp & 0xffff) as i32;
             let height = ((lp >> 16) & 0xffff) as i32;
             size_close_overlay_region(w, width, height);
+            let state = close_overlay_state(w);
+            if state > 0 {
+                show_close_hover_popup(w, state >= 2);
+            }
+            0
+        }
+        WM_MOVE => {
+            let state = close_overlay_state(w);
+            if state > 0 {
+                show_close_hover_popup(w, state >= 2);
+            }
             0
         }
         WM_MOUSEMOVE => {
-            set_close_overlay_hover(w, true);
+            if close_overlay_state(w) == 0 {
+                set_close_overlay_state(w, 1);
+            }
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -378,12 +628,37 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
             0
         }
         WM_MOUSELEAVE => {
-            set_close_overlay_hover(w, false);
+            set_close_overlay_state(w, 0);
             0
         }
         WM_SHOWWINDOW if wp == 0 => {
-            set_close_overlay_hover(w, false);
+            reset_close_overlay_hover(w);
             0
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if close_overlay_state(w) != 0 {
+                set_close_overlay_state(w, 2);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            set_close_overlay_state(w, 0);
+            // 命中微信 / 飞书系自带 × 区域：仅通知宿主自身收至 Focus 托盘，绝不把点击透传给客户端。
+            let host = GetPropW(w, OVERLAY_HOST_PROP) as HWND;
+            if !host.is_null() && IsWindow(host) != 0 {
+                PostMessageW(host, WM_CLOSE, 0, 0);
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            let popup = GetPropW(w, OVERLAY_POPUP_PROP) as HWND;
+            if !popup.is_null() {
+                RemovePropW(w, OVERLAY_POPUP_PROP);
+                if IsWindow(popup) != 0 {
+                    DestroyWindow(popup);
+                }
+            }
+            DefWindowProcW(w, m, wp, lp)
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
         WM_NCHITTEST => edge_overlay_ht(w, lp).unwrap_or(HTCLIENT as usize) as isize,
@@ -396,24 +671,12 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
         }
         WM_NCLBUTTONDOWN => {
             if let Some(res) = edge_overlay_nclbuttondown(w, wp, lp) {
+                set_close_overlay_state(w, 0);
                 return res;
             }
             DefWindowProcW(w, m, wp, lp)
         }
-        WM_LBUTTONUP => {
-            // 命中微信 / 飞书系自带 × 区域：仅通知宿主自身收至 Focus 托盘，绝不把点击透传给客户端。
-            let host = GetPropW(w, OVERLAY_HOST_PROP) as HWND;
-            if !host.is_null() && IsWindow(host) != 0 {
-                PostMessageW(host, WM_CLOSE, 0, 0);
-            }
-            0
-        }
-        WM_LBUTTONDOWN
-        | WM_LBUTTONDBLCLK
-        | WM_RBUTTONDOWN
-        | WM_RBUTTONUP
-        | WM_MBUTTONDOWN
-        | WM_MBUTTONUP => 0,
+        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => 0,
         _ => DefWindowProcW(w, m, wp, lp),
     }
 }
@@ -557,7 +820,13 @@ unsafe fn create_close_overlay(pane: HWND, host: HWND) -> HWND {
         return null_mut();
     }
     if layered && SetLayeredWindowAttributes(overlay, 0, 1, LWA_ALPHA) != 0 {
-        SetPropW(overlay, OVERLAY_LAYERED_PROP, 1 as HANDLE);
+        let popup = create_close_hover_popup(overlay, host);
+        if popup.is_null() {
+            // 弹出层创建失败时退回覆盖层自绘，保持悬停反馈可见。
+            SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
+        } else {
+            SetPropW(overlay, OVERLAY_LAYERED_PROP, 1 as HANDLE);
+        }
     }
     SetPropW(overlay, OVERLAY_HOST_PROP, host as HANDLE);
     overlay
@@ -2158,6 +2427,25 @@ impl Client {
     }
     pub fn hidden_by_close(&self) -> bool {
         self.embedded.as_ref().is_some_and(|e| e.hidden_by_close)
+    }
+    // 宿主隐藏或最小化时主动收起顶层悬停按钮，避免它留在屏幕最上层遮挡其它窗口。
+    pub unsafe fn clear_close_hover(&self) {
+        if let Some(e) = &self.embedded {
+            if !e.overlay.is_null() && IsWindow(e.overlay) != 0 {
+                reset_close_overlay_hover(e.overlay);
+            }
+        }
+    }
+    // 宿主顶层移动时子窗不一定会收到 WM_MOVE，悬停中由宿主调用它把弹出按钮同步到新的屏幕位置。
+    pub unsafe fn refresh_close_hover(&self) {
+        if let Some(e) = &self.embedded {
+            if !e.overlay.is_null() && IsWindow(e.overlay) != 0 {
+                let state = close_overlay_state(e.overlay);
+                if state > 0 && IsWindowVisible(e.overlay) != 0 {
+                    show_close_hover_popup(e.overlay, state >= 2);
+                }
+            }
+        }
     }
     pub fn set_hidden_by_close(&mut self, hidden: bool) {
         if let Some(e) = &mut self.embedded {

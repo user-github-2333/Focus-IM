@@ -592,6 +592,7 @@ fn is_hw_render_class(name: &str) -> bool {
     name.starts_with("MMUIRenderSubWindow") && name != "MMUIRenderSubWindow"
 }
 
+// 返回 (left, top, right, bottom)，单位均为相对客户区的物理像素。
 fn badge_roi(kind: Kind, dpi: i32) -> (i32, i32, i32, i32) {
     let px = |n: i32| (n * dpi + 48) / 96;
     match kind {
@@ -599,11 +600,14 @@ fn badge_roi(kind: Kind, dpi: i32) -> (i32, i32, i32, i32) {
         Kind::WeChat => (px(20), px(56), px(76), px(132)),
         // QQ NT 96 DPI 的消息角标中心约 (42, 55)，位于微信采样范围上方。
         Kind::Qq => (px(20), px(40), px(64), px(74)),
-        // 润工作左侧「消息」导航项角标位于约 (171, 125) DIP；
-        // 宽度截到 190 DIP，避开右侧模块栏里同样显示数字的图标角标。
-        Kind::Feishu => (px(0), px(78), px(190), px(96)),
-        // 钉钉左侧「消息」导航项在 120 DPI 下约 (10,128)-(165,170) 物理像素。
-        Kind::DingTalk => (px(0), px(98), px(140), px(60)),
+        // 飞书系左侧「消息」导航行：实测润工作角标中心约 (158, 117) DIP，通用/旧布局约 (171, 125) DIP；
+        // 行本身约在 y=102..134 DIP。旧实现把 96 当成 bottom，只采到 78..96 DIP，完全错过真实角标。
+        // 这里收紧到 y=100..140 DIP，既覆盖两个角标中心，也不把下方「日历」导航行的红点误算成消息未读。
+        // 右沿截到 190 DIP，避开右侧模块栏/会话列表里同样显示数字的角标。
+        Kind::Feishu => (px(0), px(100), px(190), px(140)),
+        // 钉钉左侧「消息」导航项在 120 DPI 下约 (10,128)-(165,170) 物理像素；
+        // 旧实现把 60 当成 bottom 导致区域倒置，恒不采样。这里按 top=98、bottom=158 覆盖。
+        Kind::DingTalk => (px(0), px(98), px(140), px(158)),
     }
 }
 
@@ -696,15 +700,16 @@ pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> 
 }
 
 // 按客户区坐标裁剪并只读取左上角消息图标的角标区，不使用桌面 DC、不落盘。
+// 注意 badge_roi 返回 (left, top, right, bottom)，不是宽高，避免再次漏掉飞书系/钉钉角标。
 unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -> Option<Badge> {
     let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
-    let (left, top, width, height) = badge_roi(kind, dpi);
+    let (left, top, right, bottom) = badge_roi(kind, dpi);
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
         return None;
     }
     let capture = |target: HWND, flags: u32, ox: i32, oy: i32| -> Option<Badge> {
-        let (tl, tt, tr, tb) = (left - ox, top - oy, width - ox, height - oy);
+        let (tl, tt, tr, tb) = (left - ox, top - oy, right - ox, bottom - oy);
         if tl < 0 || tt < 0 || tr <= tl || tb <= tt {
             return None;
         }
@@ -752,13 +757,115 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     };
     // QQ 的 D3D 窗口仅在合成帧中绘制角标。读取前后都校验容器归属。
     let composed = || capture(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0);
+    // 飞书系（尤其润工作）在宿主前台可见时优先直接从屏幕读取左上角角标区：
+    // 不再向运行中的润工作发送 PrintWindow/WM_PRINT，也能拿到 Chromium 最新帧。
+    // 仅当整个角标区都在虚拟屏幕内且完全属于该窗口时才采信，被遮挡或离屏停靠时返回 None 走原路径。
+    let screen_visible = || -> Option<Badge> {
+        let mut origin = POINT::default();
+        if ClientToScreen(w, &mut origin) == 0 {
+            return None;
+        }
+        let (sl, st, sr, sb) = (
+            origin.x + left,
+            origin.y + top,
+            origin.x + right,
+            origin.y + bottom,
+        );
+        let (vx, vy) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        let (vw, vh) = (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        );
+        if sl < vx || st < vy || sr > vx + vw || sb > vy + vh {
+            return None;
+        }
+        let belongs = |x: i32, y: i32| {
+            let hit = WindowFromPoint(POINT { x, y });
+            hit == w || (!hit.is_null() && IsChild(w, hit) != 0)
+        };
+        let uncovered = || {
+            // 采样框左沿贴着客户区边缘，会被宿主的 6 DIP 边缘缩放层（兄弟窗）压住；
+            // 校验点向内缩 8 DIP，既能确认角标区未被其它窗口遮挡，也不会误判成被遮挡。
+            let inset = (8 * dpi + 48) / 96;
+            let (il, it, ir, ib) = (sl + inset, st + inset, sr - 1 - inset, sb - 1 - inset);
+            let cx = (sl + sr) / 2;
+            let cy = (st + sb) / 2;
+            [(il, it), (ir, it), (il, ib), (ir, ib), (cx, cy)]
+                .into_iter()
+                .all(|(x, y)| belongs(x, y))
+        };
+        if !uncovered() || ClientToScreen(w, &mut origin) == 0 {
+            return None;
+        }
+        // 校验期间窗口可能被重新停靠/移动，起止坐标一致才继续。
+        if (origin.x + left, origin.y + top) != (sl, st) {
+            return None;
+        }
+        let (tl, tt, tr, tb) = (left, top, right, bottom);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tr,
+                biHeight: -tb,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if bmp.is_null() {
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (tr * tb) as usize).fill(0);
+        let mut out = None;
+        let screen = GetDC(null_mut());
+        if !screen.is_null() {
+            let ready = IntersectClipRect(dc, tl, tt, tr, tb) > 1;
+            let blit = ready
+                && BitBlt(
+                    dc,
+                    tl,
+                    tt,
+                    tr - tl,
+                    tb - tt,
+                    screen,
+                    sl,
+                    st,
+                    SRCCOPY,
+                ) != 0
+                && GdiFlush() != 0
+                && uncovered();
+            ReleaseDC(null_mut(), screen);
+            if blit {
+                let mut pixels = Vec::with_capacity(((tr - tl) * (tb - tt)) as usize);
+                for y in tt..tb {
+                    let row = ptr.cast::<u32>().add((y * tr + tl) as usize);
+                    pixels.extend_from_slice(std::slice::from_raw_parts(row, (tr - tl) as usize));
+                }
+                out = detect(&pixels, (tr - tl) as usize, dpi as usize, templates);
+            }
+        }
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        out
+    };
     let result = match kind {
         Kind::Qq if allow_full => composed(),
         Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
-        Kind::Feishu | Kind::DingTalk if allow_full => {
+        Kind::Feishu if allow_full => screen_visible()
+            .or_else(composed)
+            .or_else(|| capture(w, PW_CLIENTONLY, 0, 0)),
+        Kind::Feishu => capture(w, PW_CLIENTONLY, 0, 0),
+        Kind::DingTalk if allow_full => {
             composed().or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
         }
-        Kind::Feishu | Kind::DingTalk => capture(w, PW_CLIENTONLY, 0, 0),
+        Kind::DingTalk => capture(w, PW_CLIENTONLY, 0, 0),
         Kind::WeChat => {
             let sub = find_render_subwindow_info(w);
             sample_wechat(
@@ -1910,6 +2017,32 @@ fn wechat_42_digit_8_red_avatar_shifted_y_and_contacts_isolation() {
     // 5) 通讯录红点位于 y=142..156 框外不误报。
     let (roi, rw) = unsafe { render_sidebar_and_crop_wechat_roi(0x1f1f20, false, Some((42, 142, "8")), None) };
     assert_eq!(detect(&roi, rw, 96, &templates), Some(Badge::None));
+}
+
+#[test]
+fn badge_roi_covers_feishu_and_dingtalk_nav_badges() {
+    // badge_roi 返回 (left, top, right, bottom)：飞书系实测「消息」角标中心约 (158, 117) DIP，
+    // 通用布局记录约 (171, 125) DIP；半径约 7 DIP 的完整角标必须落在采样框内。
+    // 下方「日历」导航行从约 y=144 DIP 开始，不得纳入，避免日历红点被误判成消息未读。
+    for dpi in [96, 120, 144, 192] {
+        let (l, t, r, b) = badge_roi(Kind::Feishu, dpi);
+        for (cx, cy) in [(158, 117), (171, 125)] {
+            let (bx, by) = (cx * dpi / 96, cy * dpi / 96);
+            let radius = 7 * dpi / 96;
+            assert!(l <= bx - radius && bx + radius <= r && t <= by - radius && by + radius <= b, "feishu roi {dpi}: {:?} center ({cx}, {cy})", (l, t, r, b));
+        }
+        assert!(b < 144 * dpi / 96, "feishu roi reaches calendar row at {dpi} DPI: {:?}", (l, t, r, b));
+        let (l, t, r, b) = badge_roi(Kind::DingTalk, dpi);
+        let (bx0, by0, bx1, by1) = (
+            10 * dpi / 120,
+            128 * dpi / 120,
+            165 * dpi / 120,
+            170 * dpi / 120,
+        );
+        assert!(l <= bx0 && bx1 <= r && t <= by0 && by1 <= b, "dingtalk roi {dpi}: {:?}", (l, t, r, b));
+    }
+    assert_eq!(badge_roi(Kind::Feishu, 96), (0, 100, 190, 140));
+    assert_eq!(badge_roi(Kind::DingTalk, 96), (0, 98, 140, 158));
 }
 
 #[test]
