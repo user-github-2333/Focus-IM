@@ -865,6 +865,12 @@ fn step_post_attach_sync(
 const GPU_MISSING_DEBOUNCE_COUNT: u8 = 3;
 const GPU_MISSING_DEBOUNCE_MS: u64 = 1500;
 
+// 飞书系窗口未激活或宿主隐藏到托盘时一律停靠到屏外可见表面，
+// 保持 Chromium 持续出帧以便采样左侧「消息」导航角标。
+fn should_park_feishu(live: bool, selected: bool) -> bool {
+    !(live && selected)
+}
+
 fn should_unpark_on_missing_gpu_child(
     missing_state: &mut Option<(Instant, u8)>,
     now: Instant,
@@ -2098,7 +2104,7 @@ impl Client {
             false
         } else {
             match self.kind {
-                Kind::Qq | Kind::Feishu => {
+                Kind::Qq => {
                     if has_child(w!("Intermediate D3D Window")) {
                         e.gpu_child_missing_since = None;
                         true
@@ -2114,6 +2120,10 @@ impl Client {
                         false
                     }
                 }
+                // 飞书系（尤其润工作）不保证存在 Intermediate D3D Window 子窗；
+                // 隐藏到托盘或切到其他账号时仍须停靠到屏外可见表面，让 Chromium 继续出帧，
+                // 才能从左侧「消息」导航角标采样未读，而不依赖位于 Win11 折叠区的托盘图标。
+                Kind::Feishu => should_park_feishu(live, selected),
                 Kind::WeChat => {
                     has_child(w!("MMUIRenderSubWindowHW"))
                         || (!live && has_child(w!("MMUIRenderSubWindow")))
@@ -5551,6 +5561,12 @@ fn pane_focus_gpu_debounce_and_post_click_release_guards() {
         &mut state2,
         t0 + Duration::from_millis(GPU_MISSING_DEBOUNCE_MS)
     ));
+    // 飞书系（含润工作）隐藏到托盘或切到其他账号时始终停靠屏外可见表面，
+    // 保持 Chromium 出帧，避免润工作托盘图标位于折叠区时漏检未读角标。
+    assert!(!should_park_feishu(true, true));
+    assert!(should_park_feishu(false, true));
+    assert!(should_park_feishu(true, false));
+    assert!(should_park_feishu(false, false));
 
     // post_client_click 投递 WM_LBUTTONUP 前五项复查及 DOWN 后配对释放决策。
     assert!(allow_post_click_release(true, true, true, true, true));
