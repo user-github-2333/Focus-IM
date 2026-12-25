@@ -6269,13 +6269,33 @@ fn post_client_click_pairs_button_up_on_normal_and_cancel_paths() {
         assert!(SYNTH_CLICK.lock().unwrap().is_none());
 
         // 2) DOWN 后 cancel_gen 失效：仍配对补发 UP 且返回 false，并清理 SYNTH_CLICK 槽位。
+        // 用「SYNTH_CLICK 已记录」作为取消触发条件并持续递增代次，直到调用返回，
+        // 不再依赖固定 5ms sleep 去抢 25ms 等待窗口（繁忙机器上线程启动延迟会导致漏取消）。
         let g2 = cancel_focus_unread();
-        let canceller = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(5));
-            cancel_focus_unread();
+        let ready = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready_c = ready.clone();
+        let stop_c = stop.clone();
+        let canceller = std::thread::spawn(move || {
+            ready_c.store(true, Ordering::SeqCst);
+            while SYNTH_CLICK.lock().unwrap().is_none() {
+                if stop_c.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            while !stop_c.load(Ordering::SeqCst) {
+                cancel_focus_unread();
+                std::thread::yield_now();
+            }
         });
-        assert!(!post_client_click(child, br, g2, scope));
+        while !ready.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let normal = post_client_click(child, br, g2, scope);
+        stop.store(true, Ordering::SeqCst);
         canceller.join().unwrap();
+        assert!(!normal);
         assert_eq!(drain_msgs(child), vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]);
         assert!(SYNTH_CLICK.lock().unwrap().is_none());
 

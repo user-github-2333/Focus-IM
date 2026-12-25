@@ -71,6 +71,17 @@ pub enum AddAction {
     Refresh,
 }
 
+// 弹窗统一开启 TME_LEAVE 跟踪：光标移出窗口后清除悬停高亮，避免按钮一直保持 hover 态。
+unsafe fn track_mouse_leave(w: HWND) {
+    let mut ev = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: w,
+        dwHoverTime: 0,
+    };
+    TrackMouseEvent(&mut ev);
+}
+
 // =========================================================================
 // 1. 通用 400 DIP 显式二次确认弹窗（用于退出应用、开启自启、授权自启自动接入）
 // =========================================================================
@@ -176,6 +187,7 @@ unsafe extern "system" fn confirm_proc(w: HWND, m: u32, wp: usize, lp: isize) ->
             return 0;
         }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = confirm_hit(
                 st.ok_w,
@@ -184,6 +196,13 @@ unsafe extern "system" fn confirm_proc(w: HWND, m: u32, wp: usize, lp: isize) ->
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -379,17 +398,11 @@ fn settings_hit(snap: &SettingsSnap, dx: f32, dy: f32) -> i32 {
             return 12;
         }
     }
-    if (168.0..=226.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 20;
-    }
-    if (226.0..=284.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 21;
-    }
-    if (284.0..=342.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 22;
-    }
-    if (342.0..=400.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 23;
+    // 与绘制的高亮底板 [18, y + 3, 396, 52] 完全一致：有悬停反馈的地方都可点击。
+    for (top, hit) in [(171.0f32, 20), (229.0, 21), (287.0, 22), (345.0, 23)] {
+        if (18.0..=414.0).contains(&dx) && (top..=top + 52.0).contains(&dy) {
+            return hit;
+        }
     }
     if (416.0..=444.0).contains(&dy) {
         match update {
@@ -425,21 +438,22 @@ fn settings_hit(snap: &SettingsSnap, dx: f32, dy: f32) -> i32 {
         }
     }
     if (498.0..=530.0).contains(&dy) {
-        if (24.0..=112.0).contains(&dx) {
+        // 三个文字入口的命中区与悬停底板 [x - 8, 498, w + 16, 32] 一致。
+        if (16.0..=120.0).contains(&dx) {
             return 30;
         }
-        if (156.0..=236.0).contains(&dx) {
+        if (148.0..=244.0).contains(&dx) {
             return 31;
         }
-        if (280.0..=396.0).contains(&dx) {
+        if (278.0..=398.0).contains(&dx) {
             return 32;
         }
     }
     if (564.0..=602.0).contains(&dy) {
-        if (24.0..=110.0).contains(&dx) {
+        if (18.0..=114.0).contains(&dx) {
             return 3;
         }
-        if (124.0..=304.0).contains(&dx) {
+        if (120.0..=308.0).contains(&dx) {
             return 4;
         }
         if (324.0..=408.0).contains(&dx) {
@@ -447,7 +461,7 @@ fn settings_hit(snap: &SettingsSnap, dx: f32, dy: f32) -> i32 {
         }
     }
     if snap.needs_elevation && snap.status.is_none() && (532.0..=558.0).contains(&dy) {
-        if (20.0..=412.0).contains(&dx) {
+        if (18.0..=414.0).contains(&dx) {
             return 33;
         }
     }
@@ -749,6 +763,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             return HTCLIENT as isize;
         }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = settings_hit(
                 &st.snap,
@@ -757,6 +772,13 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -1055,7 +1077,7 @@ fn scenario_hit(st: &ScenarioState<'_>, dx: f32, dy: f32) -> i32 {
             if (288.0..=376.0).contains(&dx) {
                 return 3;
             }
-            if edit_idx != SCENARIO_NEW && (24.0..=144.0).contains(&dx) {
+            if edit_idx != SCENARIO_NEW && (18.0..=150.0).contains(&dx) {
                 return 5;
             }
         }
@@ -1068,7 +1090,7 @@ fn scenario_hit(st: &ScenarioState<'_>, dx: f32, dy: f32) -> i32 {
             if (300.0..=374.0).contains(&dx) {
                 return 100 + i as i32 * 2 + 1;
             }
-            if (236.0..=294.0).contains(&dx) {
+            if (232.0..=298.0).contains(&dx) {
                 return 100 + i as i32 * 2;
             }
         }
@@ -1169,8 +1191,9 @@ unsafe fn paint_scenarios(w: HWND, dc: HDC, st: &mut ScenarioState<'_>) {
                     p.divider,
                 );
             }
-            st.canvas.text(&sc.name, [36.0, y + 7.0, 224.0, 22.0], F_MENU, p.ink);
-            st.canvas.text(&sc.summary(), [36.0, y + 30.0, 250.0, 18.0], F_SUB, p.minor);
+            // 文本区止于右侧「编辑」按钮前 8 DIP，避免长名称/摘要与按钮重叠或抢走命中区。
+            st.canvas.text(&sc.name, [36.0, y + 7.0, 188.0, 22.0], F_MENU, p.ink);
+            st.canvas.text(&sc.summary(), [36.0, y + 30.0, 188.0, 18.0], F_SUB, p.minor);
             if st.hover == edit_h {
                 st.canvas.fill([232.0, y + 14.0, 66.0, 30.0], 15.0, p.hover);
             }
@@ -1246,6 +1269,7 @@ unsafe extern "system" fn scenario_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             return 0;
         }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = scenario_hit(
                 st,
@@ -1254,6 +1278,13 @@ unsafe extern "system" fn scenario_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -1526,13 +1557,14 @@ fn manage_hit(st: &ManageState<'_>, dx: f32, dy: f32) -> i32 {
     }
     let extra = manage_extra(st.qq_classic_count);
     if (348.0 + extra..=378.0 + extra).contains(&dy) {
-        if (24.0..=114.0).contains(&dx) {
+        // 命中区与底部悬停底板一致：刷新 [18, 114]、重新识别 [124, 284]、添加 [296, 380]。
+        if (18.0..=114.0).contains(&dx) {
             return 2;
         }
-        if (300.0..=376.0).contains(&dx) {
+        if (296.0..=380.0).contains(&dx) {
             return 3;
         }
-        if (130.0..=290.0).contains(&dx) && st.rows.iter().any(|r| r.account_retryable) {
+        if (124.0..=284.0).contains(&dx) && st.rows.iter().any(|r| r.account_retryable) {
             return 6;
         }
     }
@@ -1595,9 +1627,16 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
     }
 
     if st.rows.is_empty() {
+        // 两行居中短文案：352 DIP 宽度内完整显示，不做硬裁切。
         st.canvas.text(
-            "未发现微信、QQ、飞书系或钉钉窗口，点下方「刷新列表」或「添加账号」。",
-            [24.0, 180.0, cw - 48.0, 28.0],
+            "未发现可接入的客户端窗口",
+            [24.0, 172.0, cw - 48.0, 24.0],
+            F_SUB_C,
+            p.ink,
+        );
+        st.canvas.text(
+            "请打开微信、QQ、飞书系或钉钉后，点「刷新列表」",
+            [24.0, 202.0, cw - 48.0, 22.0],
             F_SUB_C,
             p.minor,
         );
@@ -1762,6 +1801,7 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
             return 0;
         }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = manage_hit(
                 st,
@@ -1770,6 +1810,13 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -2099,7 +2146,7 @@ fn add_hit_raw(candidates_len: usize, qq_classic_count: usize, dx: f32, dy: f32)
     }
     let footer_y = add_footer_y(qq_classic_count);
     if (footer_y..=footer_y + 38.0).contains(&dy) {
-        if (24.0..=114.0).contains(&dx) {
+        if (18.0..=114.0).contains(&dx) {
             return 4;
         }
         if (ADD_W - 108.0..=ADD_W - 24.0).contains(&dx) {
@@ -2256,6 +2303,7 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
             return 0;
         }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = add_hit(
                 st,
@@ -2264,6 +2312,13 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -2546,6 +2601,7 @@ unsafe extern "system" fn shortcuts_proc(w: HWND, m: u32, wp: usize, lp: isize) 
             return 0;
         }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = shortcuts_hit(
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
@@ -2553,6 +2609,13 @@ unsafe extern "system" fn shortcuts_proc(w: HWND, m: u32, wp: usize, lp: isize) 
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -2679,18 +2742,27 @@ mod tests {
         assert!(add_list_y(0) >= add_tray_hint_y(0) + 18.0);
         assert_eq!(add_tray_hint_y(1) - add_tray_hint_y(0), 24.0);
 
-        // 公共上部按钮
-        assert_eq!(add_hit_raw(0, 0, 368.0, 34.0), 1);
-        assert_eq!(add_hit_raw(0, 0, 100.0, 140.0), 2);
-        assert_eq!(add_hit_raw(0, 0, 290.0, 140.0), 3);
+        // 公共上部：关闭区在 480 DIP 布局右上角，四张平台卡片横排。
+        assert_eq!(add_hit_raw(0, 0, 448.0, 34.0), 1);
+        assert_eq!(add_hit_raw(0, 0, 432.0, 18.0), 1);
+        assert_eq!(add_hit_raw(0, 0, 464.0, 50.0), 1);
+        assert_eq!(add_hit_raw(0, 0, 368.0, 34.0), 0);
+        assert_eq!(add_hit_raw(0, 0, 431.0, 34.0), 0);
+        assert_eq!(add_hit_raw(0, 0, 100.0, 140.0), 2); // 微信
+        assert_eq!(add_hit_raw(0, 0, 290.0, 140.0), 6); // 润工作/飞书系
+        assert_eq!(add_hit_raw(0, 0, 160.0, 140.0), 3); // QQ
+        assert_eq!(add_hit_raw(0, 0, 400.0, 140.0), 7); // 钉钉
 
-        // qq_classic_count == 0：候选列表与底栏命中
+        // qq_classic_count == 0：候选列表与底栏命中（480 DIP 布局）。
         let y0 = add_list_y(0);
-        assert_eq!(add_hit_raw(3, 0, 340.0, y0 + 20.0), 100);
-        assert_eq!(add_hit_raw(3, 0, 270.0, y0 + 20.0), 101);
-        assert_eq!(add_hit_raw(3, 0, 340.0, y0 + 52.0 * 2.0 + 20.0), 104);
+        assert_eq!(add_hit_raw(3, 0, 420.0, y0 + 20.0), 100);
+        assert_eq!(add_hit_raw(3, 0, 350.0, y0 + 20.0), 101);
+        assert_eq!(add_hit_raw(3, 0, 420.0, y0 + 52.0 * 2.0 + 20.0), 104);
         assert_eq!(add_hit_raw(3, 0, 60.0, add_footer_y(0) + 18.0), 4);
-        assert_eq!(add_hit_raw(3, 0, 330.0, add_footer_y(0) + 18.0), 5);
+        assert_eq!(add_hit_raw(3, 0, 18.0, add_footer_y(0) + 18.0), 4);
+        assert_eq!(add_hit_raw(3, 0, 17.0, add_footer_y(0) + 18.0), 0);
+        assert_eq!(add_hit_raw(3, 0, 420.0, add_footer_y(0) + 18.0), 5);
+        assert_eq!(add_hit_raw(3, 0, 371.0, add_footer_y(0) + 18.0), 0);
         // 常驻托盘提示行与状态行区域不误触按钮
         assert_eq!(add_hit_raw(3, 0, 60.0, add_tray_hint_y(0) + 9.0), 0);
         assert_eq!(add_hit_raw(3, 0, 60.0, add_status_y(0) + 10.0), 0);
@@ -2698,12 +2770,99 @@ mod tests {
         // qq_classic_count > 0：横幅展开后下移 24 DIP，旧底栏坐标不再命中
         let y1 = add_list_y(1);
         assert_eq!(y1 - y0, 24.0);
-        assert_eq!(add_hit_raw(2, 1, 340.0, y1 + 20.0), 100);
-        assert_eq!(add_hit_raw(2, 1, 270.0, y1 + 52.0 + 20.0), 103);
+        assert_eq!(add_hit_raw(2, 1, 420.0, y1 + 20.0), 100);
+        assert_eq!(add_hit_raw(2, 1, 350.0, y1 + 52.0 + 20.0), 103);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(1) + 18.0), 4);
-        assert_eq!(add_hit_raw(2, 1, 330.0, add_footer_y(1) + 18.0), 5);
+        assert_eq!(add_hit_raw(2, 1, 420.0, add_footer_y(1) + 18.0), 5);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_tray_hint_y(1) + 9.0), 0);
         assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(0) + 10.0), 0);
+    }
+
+    #[test]
+    fn manage_and_scenario_hit_regions_match_hover_fills() {
+        let mut noop_manage = |_: ManageAction| (Vec::new(), String::new(), 0usize);
+        let mut manage = unsafe {
+            ManageState {
+                dark: false,
+                rows: vec![ManageRow {
+                    id: 1,
+                    kind: Kind::WeChat,
+                    label: "微信",
+                    name: "测试账号".to_owned(),
+                    pid: 1,
+                    embedded: false,
+                    failed: None,
+                    needs_elevation: false,
+                    account_failure: None,
+                    account_retryable: true,
+                }],
+                status: String::new(),
+                qq_classic_count: 0,
+                scroll: 0.0,
+                hover: 0,
+                busy: false,
+                done: false,
+                next: None,
+                canvas: Canvas::new().expect("Canvas::new for ManageState"),
+                on_action: &mut noop_manage,
+            }
+        };
+        // 底栏悬停底板：刷新 [18, 114]、重新识别 [124, 284]、添加 [296, 380]。
+        assert_eq!(manage_hit(&manage, 18.0, 360.0), 2);
+        assert_eq!(manage_hit(&manage, 114.0, 360.0), 2);
+        assert_eq!(manage_hit(&manage, 17.0, 360.0), 0);
+        assert_eq!(manage_hit(&manage, 124.0, 360.0), 6);
+        assert_eq!(manage_hit(&manage, 284.0, 360.0), 6);
+        assert_eq!(manage_hit(&manage, 285.0, 360.0), 0);
+        assert_eq!(manage_hit(&manage, 296.0, 360.0), 3);
+        assert_eq!(manage_hit(&manage, 380.0, 360.0), 3);
+        assert_eq!(manage_hit(&manage, 381.0, 360.0), 0);
+        manage.rows[0].account_retryable = false;
+        assert_eq!(manage_hit(&manage, 200.0, 360.0), 0);
+        // QQ 经典模式横幅出现时底栏整体下移 62 DIP。
+        manage.qq_classic_count = 1;
+        assert_eq!(manage_hit(&manage, 100.0, 348.0 + 62.0 + 15.0), 2);
+        assert_eq!(manage_hit(&manage, 100.0, 360.0), 0);
+
+        let mut noop_scenario = |_: HWND, _: ScenarioAction| ScenarioSnap {
+            dark: false,
+            scenarios: Vec::new(),
+            status: None,
+        };
+        let mut scen = unsafe {
+            ScenarioState {
+                snap: ScenarioSnap {
+                    dark: false,
+                    scenarios: desktop::default_scenarios(),
+                    status: None,
+                },
+                hover: 0,
+                editing: None,
+                draft: desktop::Scenario::default(),
+                done: false,
+                canvas: Canvas::new().expect("Canvas::new for ScenarioState"),
+                on_action: &mut noop_scenario,
+            }
+        };
+        // 列表行：文本止于 x=224，「编辑」底板 [232, 298]、「启动」[300, 374]。
+        let y = SCENARIO_LIST_TOP;
+        assert_eq!(scenario_hit(&scen, 232.0, y + 14.0), 100);
+        assert_eq!(scenario_hit(&scen, 298.0, y + 44.0), 100);
+        assert_eq!(scenario_hit(&scen, 224.0, y + 29.0), 0);
+        assert_eq!(scenario_hit(&scen, 299.0, y + 29.0), 0);
+        assert_eq!(scenario_hit(&scen, 300.0, y + 29.0), 101);
+        assert_eq!(scenario_hit(&scen, 374.0, y + 29.0), 101);
+        assert_eq!(scenario_hit(&scen, 375.0, y + 29.0), 0);
+        // 编辑页：「删除场景」底板 [18, 150]，「取消」[190, 278]，「保存」[288, 376]。
+        scen.editing = Some(0);
+        let cy = SCENARIO_EDIT_H as f32 - 56.0;
+        assert_eq!(scenario_hit(&scen, 18.0, cy + 19.0), 5);
+        assert_eq!(scenario_hit(&scen, 150.0, cy + 19.0), 5);
+        assert_eq!(scenario_hit(&scen, 151.0, cy + 19.0), 0);
+        assert_eq!(scenario_hit(&scen, 190.0, cy + 19.0), 4);
+        assert_eq!(scenario_hit(&scen, 278.0, cy + 19.0), 4);
+        assert_eq!(scenario_hit(&scen, 288.0, cy + 19.0), 3);
+        assert_eq!(scenario_hit(&scen, 376.0, cy + 19.0), 3);
     }
 
     #[test]
@@ -2717,8 +2876,9 @@ mod tests {
         assert!(cancel[0] + cancel[2] < ok[0]);
         assert_eq!(confirm_hit(ok_w, ok[0] + ok[2] - 4.0, 160.0), 3);
         assert_eq!(confirm_hit(ok_w, cancel[0] + 4.0, 160.0), 2);
-        // 默认短文案保持原有最小 88 DIP 布局。
-        let (cancel, ok) = confirm_rects(confirm_ok_width(60.0));
+        // 默认短文案保持原有最小 88 DIP 布局（文字宽 50 时 50+36 < 88，取最小值 88）。
+        assert_eq!(confirm_ok_width(50.0), 88.0);
+        let (cancel, ok) = confirm_rects(confirm_ok_width(50.0));
         assert_eq!((ok[0], ok[2]), (288.0, 88.0));
         assert_eq!(cancel[0], 194.0);
         unsafe {
@@ -2810,6 +2970,34 @@ mod tests {
                     "dialog status text too wide for 400 DIP dialog ({w} > 352): {text}"
                 );
             }
+            // 窗口管理空态改为两行居中短文案，每行必须在 352 DIP 文本区内完整显示。
+            for text in [
+                "未发现可接入的客户端窗口",
+                "请打开微信、QQ、飞书系或钉钉后，点「刷新列表」",
+            ] {
+                let w = canvas.measure_text(text, F_SUB_C);
+                println!("manage empty-state width: {w:.2} / 352.0 DIP | {text}");
+                assert!(
+                    w <= 352.0,
+                    "manage empty-state line too wide for 400 DIP dialog ({w} > 352): {text}"
+                );
+            }
+            // 场景列表文本区收窄到 188 DIP（右侧留给编辑/启动按钮）；名称与摘要都启用了省略号裁剪。
+            let long_name = "这是一个非常非常长的自定义场景名称用于验证省略号裁剪不会碰到编辑按钮";
+            let w = canvas.measure_text(long_name, F_MENU);
+            assert!(w > 188.0);
+            let max_summary = desktop::Scenario {
+                name: String::new(),
+                wechat: 5,
+                qq: 5,
+                feishu: 1,
+                dingtalk: 5,
+            }
+            .summary();
+            println!(
+                "scenario max summary width: {:.2} / 188.0 DIP | {max_summary}",
+                canvas.measure_text(&max_summary, F_SUB)
+            );
         }
     }
 }

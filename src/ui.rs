@@ -3677,7 +3677,21 @@ pub unsafe fn show_popover_sized(
                 let need = (37.0 + canvas.measure_text(label, F_MENU) + 12.0 + bw + 14.0).min(320.0);
                 actual_dip_w = actual_dip_w.max(need);
             }
-            _ => {}
+            PopoverRow::Header(title) => {
+                actual_dip_w = actual_dip_w.max((canvas.measure_text(title, F_SUB) + 24.0).min(336.0));
+            }
+            // 长账号名或诊断说明在窄菜单里不再被省略号吞掉，菜单随内容适度加宽。
+            PopoverRow::Note(text) => {
+                actual_dip_w = actual_dip_w.max((canvas.measure_text(text, F_SUB) + 24.0).min(336.0));
+            }
+            PopoverRow::Identity { title, subtitle } => {
+                let need = canvas
+                    .measure_text(title, F_ACC)
+                    .max(canvas.measure_text(subtitle, F_SUB))
+                    + 24.0;
+                actual_dip_w = actual_dip_w.max(need.min(336.0));
+            }
+            PopoverRow::Divider => {}
         }
     }
     let total_dip_h: f32 = 12.0 + rows.iter().map(PopoverRow::height).sum::<f32>();
