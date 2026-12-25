@@ -2231,6 +2231,7 @@ impl App {
         let runtime_auto_attach = self.auto_dock_primed && self.settings.auto_attach_enabled();
         let mut changed = self.clients.len() != n;
         let mut added = 0usize;
+        let mut first_error = None;
         for mut c in client::discover() {
             if self.clients.iter().any(|old| old.hwnd == c.hwnd) {
                 continue;
@@ -2242,7 +2243,9 @@ impl App {
                 .iter()
                 .any(|t| t.matches(c.hwnd as usize, c.pid, c.start_time));
             if exact_reattach || startup_auto_attach || runtime_auto_attach {
-                let _ = c.attach(self.host);
+                if let Err(reason) = c.attach(self.host) {
+                    first_error.get_or_insert_with(|| format!("{} · {reason}", c.label));
+                }
             }
             self.clients.push(c);
             changed = true;
@@ -2287,6 +2290,9 @@ impl App {
             if !dlg.is_null() && IsWindow(dlg) != 0 {
                 PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
             }
+        }
+        if let Some(message) = first_error {
+            self.show_toast(message);
         }
         self.probe_accounts();
         added
@@ -2483,7 +2489,7 @@ impl App {
                 name: c.name(),
                 pid: c.pid,
                 embedded: c.embedded.is_some(),
-                failed: c.failed,
+                failed: c.failed.clone(),
                 needs_elevation: c.needs_elevation,
                 account_failure: (c.account.is_none()
                     && c.account_probes >= client::ACCOUNT_AUTO_PROBES)
@@ -2556,10 +2562,9 @@ impl App {
             self.refresh_list();
             self.layout();
         }
-        if fail_count > 0 && ok_count > 0 {
-            self.show_toast(format!("已接入 {ok_count} 个，{fail_count} 个需要重试"));
-        } else if fail_count > 0 {
-            self.show_toast(format!("{fail_count} 个窗口接入失败，请确认可用后重试"));
+        if let Some(i) = first_failed {
+            let reason = self.clients[i].failed.as_deref().unwrap_or("请刷新窗口后重试");
+            self.show_toast(format!("已接入 {ok_count} 个，失败 {fail_count} 个。{reason}"));
         } else if ok_count == 1 {
             if let Some(name) = first_new.and_then(|i| self.clients.get(i)).map(Client::name) {
                 self.show_toast(format!("已接入 {name}"));
@@ -5304,7 +5309,7 @@ unsafe fn run_pending_modal(host: HWND) {
                                 } else {
                                     app.index_of(cid)
                                         .and_then(|i| app.clients.get(i))
-                                        .and_then(|c| c.failed)
+                                        .and_then(|c| c.failed.as_deref())
                                         .unwrap_or("接入失败，请确认窗口响应后重试")
                                         .to_owned()
                                 }

@@ -753,7 +753,7 @@ pub struct ItemView {
     pub status: String,
     pub badge_text: String,
     pub embedded: bool,
-    pub failed: Option<&'static str>,
+    pub failed: Option<String>,
     pub needs_elevation: bool,
     pub account_failure: Option<&'static str>,
     pub unread: bool,
@@ -826,7 +826,7 @@ impl From<&Client> for ItemView {
             status: format!("{} · {state}", c.label),
             badge_text,
             embedded: c.embedded.is_some(),
-            failed: c.failed,
+            failed: c.failed.clone(),
             needs_elevation: c.needs_elevation,
             account_failure,
             unread: c.unread(),
@@ -2865,7 +2865,7 @@ impl Canvas {
                 let account_msg = item
                     .account_failure
                     .map(|reason| format!("账号未识别：{reason}"));
-                if let Some(err) = item.failed {
+                if let Some(err) = item.failed.as_deref() {
                     self.text(err, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
                 } else if let Some(msg) = account_msg.as_deref() {
                     self.text(msg, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);

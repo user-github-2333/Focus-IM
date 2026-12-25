@@ -1212,7 +1212,7 @@ pub struct Client {
     pub count: u32,
     // 按窗口记录本次尚未查看的提醒，拖拽改变顺序不会改变目标。
     pub pending: Option<Instant>,
-    pub failed: Option<&'static str>,
+    pub failed: Option<String>,
     // 接入失败是否由“客户端为管理员、宿主为普通权限”导致，需要以管理员身份重启宿主。
     pub needs_elevation: bool,
     pub embedded: Option<Embedded>,
@@ -1850,6 +1850,20 @@ pub unsafe fn discover() -> Vec<Client> {
     found
 }
 
+fn attach_diagnostic(stage: &str, code: u32, reason: &str) -> String {
+    if code == 0 {
+        format!("{stage}失败，{reason}")
+    } else {
+        format!("{stage}失败（系统错误 {code}），{reason}")
+    }
+}
+
+#[test]
+fn attach_diagnostic_preserves_stage_and_real_errors_only() {
+    assert_eq!(attach_diagnostic("嵌入窗口", 5, "访问被拒绝"), "嵌入窗口失败（系统错误 5），访问被拒绝");
+    assert_eq!(attach_diagnostic("校验窗口", 0, "窗口已关闭"), "校验窗口失败，窗口已关闭");
+}
+
 unsafe fn set_style(w: HWND, index: i32, value: u32) -> bool {
     SetLastError(0);
     SetWindowLongW(w, index, value as i32) != 0 || GetLastError() == 0
@@ -2079,33 +2093,48 @@ impl Client {
         let height = (r.bottom - r.top) - pad;
         width < 500 * dpi / 96 && height >= 350 * dpi / 96
     }
-    pub unsafe fn attach(&mut self, host: HWND) -> Result<(), &'static str> {
+    unsafe fn attach_error(&mut self, stage: &str, code: u32, fallback: &str) -> String {
+        // 系统错误在调用点立即保存，清理窗口和检查权限都会改变 GetLastError。
+        let (reason, elevate) = if let Some(pair) = privilege_failure(self.pid) {
+            pair
+        } else {
+            let hint = match code {
+                ERROR_ACCESS_DENIED => "访问被拒绝，请检查两个程序的运行权限",
+                ERROR_INVALID_WINDOW_HANDLE => "窗口已关闭或已更换，请刷新后重试",
+                ERROR_TIMEOUT => "客户端未及时响应，请稍后重试",
+                _ => fallback,
+            };
+            (hint, false)
+        };
+        let message = attach_diagnostic(stage, code, reason);
+        self.failed = Some(message.clone());
+        self.needs_elevation = elevate;
+        message
+    }
+
+    pub unsafe fn attach(&mut self, host: HWND) -> Result<(), String> {
         let w = self.hwnd;
         if self.embedded.is_some() {
             return Ok(());
         }
+        if IsWindow(w) == 0 {
+            return Err(self.attach_error("校验窗口", 0, "窗口已关闭，请刷新后重试"));
+        }
+        if IsHungAppWindow(w) != 0 {
+            return Err(self.attach_error("检查响应", 0, "客户端暂时无响应，请稍后重试"));
+        }
         if !self.valid()
             || identity(self.kind, w, self.pid).map(|(k, _)| k).as_ref() != Some(&self.key)
-            || IsHungAppWindow(w) != 0
         {
-            let (msg, needs_elevation) = if let Some((msg, need)) = privilege_failure(self.pid) {
-                (msg, need)
-            } else {
-                ("接入失败，窗口暂时没有响应。请确认客户端可用后重试。", false)
-            };
-            self.failed = Some(msg);
-            self.needs_elevation = needs_elevation;
-            return Err(msg);
+            return Err(self.attach_error("核对窗口身份", 0, "请刷新列表并重新选择主窗口"));
         }
         let mut placement = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as _,
             ..Default::default()
         };
+        SetLastError(0);
         if GetWindowPlacement(w, &mut placement) == 0 {
-            let msg = "无法记录窗口位置，已保持独立窗口。";
-            self.failed = Some(msg);
-            self.needs_elevation = false;
-            return Err(msg);
+            return Err(self.attach_error("记录窗口位置", GetLastError(), "已保持独立窗口"));
         }
         // QQ NT 通常为 PMv1、钉钉为 SystemAware，而宿主是 PMv2；只在创建本进程的容器时
         // 临时切换到客户端自身的 DPI 上下文，让容器与客户端保持一致，避免跨感知级别重父化。
@@ -2119,9 +2148,12 @@ impl Client {
         } else {
             null_mut()
         };
+        let pane_class = ensure_pane_class();
+        let instance = GetModuleHandleW(null());
+        SetLastError(0);
         let pane = CreateWindowExW(
             0,
-            ensure_pane_class(),
+            pane_class,
             null(),
             WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0,
@@ -2130,24 +2162,19 @@ impl Client {
             1,
             host,
             null_mut(),
-            GetModuleHandleW(null()),
+            instance,
             null(),
         );
+        let pane_error = GetLastError();
         if !previous.is_null() {
             SetThreadDpiAwarenessContext(previous);
         }
         if pane.is_null() {
-            let msg = "无法创建窗口容器。";
-            self.failed = Some(msg);
-            self.needs_elevation = false;
-            return Err(msg);
+            return Err(self.attach_error("创建窗口容器", pane_error, "请稍后重试"));
         }
         if AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(pane), dpi) == 0 {
             DestroyWindow(pane);
-            let msg = "窗口与容器的 DPI 模式不一致，已保留独立窗口。请检查应用兼容性设置。";
-            self.failed = Some(msg);
-            self.needs_elevation = false;
-            return Err(msg);
+            return Err(self.attach_error("匹配 DPI 模式", 0, "请检查应用兼容性设置"));
         }
         // 容器不接受文字输入。此时尚未接入外部窗口，不向子窗口递归。
         ImmAssociateContextEx(pane, null_mut(), 0);
@@ -2255,6 +2282,7 @@ impl Client {
             | WS_CHILD
             | WS_VISIBLE
             | WS_MAXIMIZEBOX;
+        let failure;
         if set_style(w, GWL_STYLE, child)
             && set_style(
                 w,
@@ -2267,7 +2295,9 @@ impl Client {
                         | WS_EX_STATICEDGE),
             )
         {
-            SetParent(w, pane);
+            SetLastError(0);
+            let parent = SetParent(w, pane);
+            let code = if parent.is_null() { GetLastError() } else { 0 };
             if GetParent(w) == pane {
                 let policy = 1i32; // DWMNCRP_DISABLED
                 windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
@@ -2304,6 +2334,9 @@ impl Client {
                 }
                 return Ok(());
             }
+            failure = ("嵌入窗口", code);
+        } else {
+            failure = ("修改窗口样式", GetLastError());
         }
         if let Some(fg) = prev_fg {
             if !fg.is_null() && IsWindow(fg) != 0 {
@@ -2315,13 +2348,7 @@ impl Client {
         }
         saved.restore(w, false);
         DestroyWindow(pane);
-        let (msg, needs_elevation) = privilege_failure(self.pid).unwrap_or((
-            "接入失败。请确认两个程序以相同权限运行，且窗口已从其他管理器弹出。",
-            false,
-        ));
-        self.failed = Some(msg);
-        self.needs_elevation = needs_elevation;
-        Err(msg)
+        Err(self.attach_error(failure.0, failure.1, "请确认窗口已从其他管理器弹出"))
     }
     pub unsafe fn hide_qq_tab(&self, taskbar: &mut notify::TaskbarBadge, force: bool) {
         if !self.kind.chromium() || self.embedded.is_none() || !self.valid() {

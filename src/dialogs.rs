@@ -14,7 +14,7 @@ pub struct ManageRow {
     pub name: String,
     pub pid: u32,
     pub embedded: bool,
-    pub failed: Option<&'static str>,
+    pub failed: Option<String>,
     pub needs_elevation: bool,
     pub account_failure: Option<&'static str>,
     pub account_retryable: bool,
@@ -1698,6 +1698,8 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
             };
             let sub = if row.failed.is_some() && row.needs_elevation {
                 format!("需要管理员权限 · PID {}", row.pid)
+            } else if let Some(reason) = row.failed.as_deref() {
+                reason.to_owned()
             } else if !row.embedded && row.failed.is_none() && row.account_failure.is_some() {
                 format!("账号未识别 · PID {}", row.pid)
             } else {
