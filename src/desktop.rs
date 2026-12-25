@@ -351,9 +351,16 @@ pub enum LoadOutcome {
 
 fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
-    let mut f = fs::File::create(path)?;
-    f.write_all(data)?;
-    f.sync_all()
+    // 不截断其他实例或上次写入留下的临时文件。
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut f = fs::File::create_new(&temp)?;
+    let result = f.write_all(data).and_then(|_| f.sync_all());
+    drop(f);
+    let result = result.and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 impl Settings {
@@ -412,11 +419,18 @@ impl Settings {
             }
         }
         let bak = path.with_extension("json.bak");
-        if let Some(settings) = fs::read(&bak).ok().and_then(|b| Self::decode(&b).ok()) {
-            LoadOutcome::Notice(
-                settings,
-                format!("配置文件损坏（{reason}），已从上一版备份恢复{kept}。"),
-            )
+        if let Some(mut settings) = fs::read(&bak).ok().and_then(|b| Self::decode(&b).ok()) {
+            // 旧备份中的移动指令可能早已取消，恢复时不能再次执行。
+            settings.pending_move = None;
+            let status = if kept.is_empty() {
+                "未能保留损坏文件，仅本次使用上一版备份".to_owned()
+            } else {
+                match settings.save_to(path) {
+                    Ok(()) => "已从上一版备份恢复".to_owned(),
+                    Err(e) => format!("仅本次使用上一版备份，写回失败：{e}"),
+                }
+            };
+            LoadOutcome::Notice(settings, format!("配置文件损坏（{reason}），{status}{kept}。"))
         } else {
             LoadOutcome::Notice(
                 Self::default(),
@@ -446,7 +460,7 @@ impl Settings {
             Ok(path) => {
                 // 程序已改名为 focus.exe 而旧配置还在：沿用旧配置，之后的保存写入 focus.json。
                 if !path.exists() {
-                    let legacy = path.with_file_name(format!("{LEGACY_EXE_NAME}.json"));
+                    let legacy = path.with_file_name(LEGACY_EXE_NAME).with_extension("json");
                     if legacy.is_file() {
                         return Self::load_from(&legacy);
                     }
@@ -463,18 +477,17 @@ impl Settings {
     // 写入前把上一版内容留作 .bak；先完整落盘再替换，避免断电后留下半截文件。
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         let data = serde_json::to_vec_pretty(self)?;
-        if let Ok(old) = fs::read(path) {
-            if old != data {
-                let bak_tmp = path.with_extension("json.bak.tmp");
-                let bak = path.with_extension("json.bak");
-                if fs::write(&bak_tmp, &old).is_ok() {
-                    let _ = fs::rename(&bak_tmp, &bak);
-                }
+        match fs::read(path) {
+            Ok(old) if old == data => return Ok(()),
+            Ok(old) => {
+                // 读取或保留损坏文件失败时，不允许再用默认值覆盖原文件或可用备份。
+                Self::decode(&old).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                write_synced(&path.with_extension("json.bak"), &old)?;
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        let temp = path.with_extension("json.tmp");
-        write_synced(&temp, &data)?;
-        fs::rename(temp, path)
+        write_synced(path, &data)
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -1649,6 +1662,9 @@ pub fn validate_move_target(dir: &Path) -> Result<PathBuf, String> {
             return Err("程序已经在这个位置了".to_owned());
         }
     }
+    let cur = std::env::current_exe().map_err(|e| e.to_string())?;
+    let name = cur.file_name().ok_or("无法确定程序文件名")?;
+    check_move_files(&dir.join(name)).map_err(|e| e.to_string())?;
     updater::check_dir_writable(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -1677,16 +1693,117 @@ pub fn stage_move_as(dir: &Path, cur_exe: &Path, new_name: Option<&std::ffi::OsS
         .or_else(|| cur_exe.file_name().map(ToOwned::to_owned))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无法确定程序文件名"))?;
     let new_exe = dir.join(name);
+    check_move_files(&new_exe)?;
     let config = cur_exe.with_extension("json");
-    if config.is_file() && config != new_exe.with_extension("json") {
-        fs::copy(&config, new_exe.with_extension("json"))?;
+    let has_config = config.try_exists()?;
+    if has_config {
+        copy_new(&config, &new_exe.with_extension("json"))?;
     }
-    let expected = fs::metadata(cur_exe)?.len();
-    let copied = fs::copy(cur_exe, &new_exe)?;
-    if copied != expected {
-        return Err(io::Error::other("程序文件复制不完整"));
+    if let Err(e) = copy_new(cur_exe, &new_exe) {
+        if has_config {
+            remove_matching_copy(&new_exe.with_extension("json"), &config);
+        }
+        return Err(e);
     }
     Ok(new_exe)
+}
+
+fn check_move_files(exe: &Path) -> io::Result<()> {
+    for file in [exe.to_owned(), exe.with_extension("json"), exe.with_extension("json.bak")] {
+        if file.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("目标位置已有 {}，请选择其他文件夹", file.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn copy_new(src: &Path, dest: &Path) -> io::Result<()> {
+    let mut input = fs::File::open(src)?;
+    let expected = input.metadata()?.len();
+    // 校验目录后仍可能出现同名文件，最终以独占创建为准。
+    let mut output = fs::File::create_new(dest)?;
+    let result = io::copy(&mut input, &mut output).and_then(|n| {
+        if n != expected {
+            return Err(io::Error::other("文件复制不完整"));
+        }
+        output.sync_all()
+    });
+    drop(output);
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    result
+}
+
+fn matching_copy(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let compare = || -> io::Result<bool> {
+        let mut left = fs::File::open(a)?;
+        let mut right = fs::File::open(b)?;
+        let mut remaining = left.metadata()?.len();
+        if remaining != right.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut x, mut y) = ([0u8; 16384], [0u8; 16384]);
+        while remaining != 0 {
+            let n = remaining.min(x.len() as u64) as usize;
+            left.read_exact(&mut x[..n])?;
+            right.read_exact(&mut y[..n])?;
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+            remaining -= n as u64;
+        }
+        Ok(true)
+    };
+    !same_path(a, b) && compare().unwrap_or(false)
+}
+
+fn remove_matching_copy(path: &Path, other: &Path) {
+    if matching_copy(path, other) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+// 启动失败只撤销本次创建且内容仍相同的文件。
+pub fn cancel_staged_move(new: &Path, old: &Path) {
+    remove_matching_copy(new, old);
+    remove_matching_copy(&new.with_extension("json"), &old.with_extension("json"));
+}
+
+fn verified_move(old: &Path, new: &Path) -> bool {
+    let renamed = legacy_exe_rename_needed(old)
+        && new.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(APP_EXE_NAME))
+        && old.parent() == new.parent();
+    let old_json = old.with_extension("json");
+    let new_json = new.with_extension("json");
+    old.is_absolute()
+        && old.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && (old.file_name() == new.file_name() || renamed)
+        && matching_copy(old, new)
+        && (matches!(old_json.try_exists(), Ok(false)) || matching_copy(&old_json, &new_json))
+}
+
+// 新宿主创建成功后才移交启动项。路径或文件内容有变化时保留原件。
+pub unsafe fn finish_move(old: &Path, new: &Path) {
+    if !verified_move(old, new) {
+        return;
+    }
+    let needs_update = [APP, LEGACY_APP].iter().any(|&name| {
+        string_value(HKEY_CURRENT_USER, RUN, name)
+            .as_deref()
+            .and_then(startup_command_path)
+            .is_some_and(|p| same_path(Path::new(p), old))
+    });
+    if needs_update && !retarget_autostart(old, new) {
+        return;
+    }
+    if fs::remove_file(old).is_ok() {
+        remove_matching_copy(&old.with_extension("json"), &new.with_extension("json"));
+    }
 }
 
 // 开机自启指向旧位置时改为新位置；其它情况不动启动项。
@@ -1699,14 +1816,17 @@ pub unsafe fn retarget_autostart(old_exe: &Path, new_exe: &Path) -> bool {
             .is_some_and(|p| same_path(Path::new(p), old_exe))
     };
     let legacy_points = points_to(string_value(HKEY_CURRENT_USER, RUN, LEGACY_APP));
-    let current_points = points_to(string_value(HKEY_CURRENT_USER, RUN, APP));
+    let current = string_value(HKEY_CURRENT_USER, RUN, APP);
+    if !points_to(current.clone()) && (!legacy_points || current.is_some()) {
+        return false;
+    }
+    if write_startup_command(&format!("\"{}\" --startup", new_exe.display())) != 0 {
+        return false;
+    }
     if legacy_points {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, LEGACY_APP);
     }
-    if legacy_points || current_points {
-        return write_startup_command(&format!("\"{}\" --startup", new_exe.display())) == 0;
-    }
-    false
+    true
 }
 
 // 程序已改名为 focus.exe，但开机自启项仍是旧值名时顺手迁移。
@@ -1744,33 +1864,28 @@ pub fn apply_pending_move(settings: &mut Settings, startup: bool) -> DeferredMov
                 .to_string_lossy()
                 .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
         });
+    settings.pending_move = None;
+    if let Err(e) = settings.save() {
+        return DeferredMove::Failed(format!("无法保存配置，已取消移动：{e}"));
+    }
     if arrived {
-        settings.pending_move = None;
-        let _ = settings.save();
         return DeferredMove::NotNeeded;
     }
-    let outcome = match validate_move_target(Path::new(&target)) {
-        Ok(dir) => match stage_move_to(&dir, &cur_exe) {
-            Ok(new_exe) => unsafe {
-                retarget_autostart(&cur_exe, &new_exe);
-                match updater::launch_moved_exe(
-                    &new_exe,
-                    std::process::id(),
-                    &cur_exe,
-                    startup,
-                    &[],
-                ) {
-                    Ok(()) => return DeferredMove::Moved,
-                    Err(e) => DeferredMove::Failed(format!("无法从新位置启动程序：{e}")),
-                }
-            },
-            Err(e) => DeferredMove::Failed(format!("无法把程序复制到新位置：{e}")),
-        },
-        Err(msg) => DeferredMove::Failed(format!("已取消原定的移动：{msg}")),
+    let dir = match validate_move_target(Path::new(&target)) {
+        Ok(dir) => dir,
+        Err(msg) => return DeferredMove::Failed(format!("已取消原定的移动：{msg}")),
     };
-    settings.pending_move = None;
-    let _ = settings.save();
-    outcome
+    let new_exe = match stage_move_to(&dir, &cur_exe) {
+        Ok(path) => path,
+        Err(e) => return DeferredMove::Failed(format!("无法把程序复制到新位置：{e}")),
+    };
+    match updater::launch_moved_exe(&new_exe, std::process::id(), &cur_exe, startup, &[]) {
+        Ok(()) => DeferredMove::Moved,
+        Err(e) => {
+            cancel_staged_move(&new_exe, &cur_exe);
+            DeferredMove::Failed(format!("无法从新位置启动程序：{e}"))
+        }
+    }
 }
 
 #[test]
@@ -2312,6 +2427,7 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
     };
     let mut first = Settings::default();
     first.theme = 7;
+    first.pending_move = Some("old request".to_owned());
     first.save_to(&path).unwrap();
     let mut second = Settings::default();
     second.theme = 9;
@@ -2331,7 +2447,17 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
     };
     assert_eq!(settings.theme, 7);
     assert!(notice.contains("备份"), "{notice}");
-    assert!(!path.exists(), "corrupt file must not stay in place");
+    assert!(settings.pending_move.is_none());
+    assert!(matches!(
+        Settings::load_from(&path),
+        LoadOutcome::Loaded(ref s) if s.theme == 7 && s.pending_move.is_none()
+    ));
+    let saved = fs::read(dir.join("focus.json.bak")).unwrap();
+    assert_eq!(Settings::decode(&saved).unwrap().theme, 7);
+    fs::write(&path, b"invalid").unwrap();
+    assert_eq!(second.save_to(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&path).unwrap(), b"invalid");
+    assert_eq!(fs::read(dir.join("focus.json.bak")).unwrap(), saved);
     assert_eq!(names().iter().filter(|n| n.contains("corrupt")).count(), 1);
 
     // 没有可用备份时退回默认设置，同样保留损坏文件而不是覆盖它。
@@ -2401,4 +2527,37 @@ fn client_process_whitelist_matches_only_supported_clients() {
     ] {
         assert!(!is_client_process_name(name), "unexpected client process: {name}");
     }
+}
+
+#[test]
+fn move_refuses_collisions_and_preserves_changed_files() {
+    let dir = std::env::temp_dir().join(format!("focus-move-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dst = dir.join("target");
+    fs::create_dir(&dst).unwrap();
+    let old = dir.join("focus.exe");
+    let old_json = old.with_extension("json");
+    fs::write(&old_json, b"preferences").unwrap();
+    assert!(stage_move_to(&dst, &old).is_err());
+    assert!(fs::read_dir(&dst).unwrap().next().is_none());
+    fs::write(&old, b"program").unwrap();
+    for name in ["focus.exe", "focus.json", "focus.json.bak"] {
+        let path = dst.join(name);
+        fs::write(&path, b"existing").unwrap();
+        let err = stage_move_to(&dst, &old).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        fs::remove_file(path).unwrap();
+    }
+    let new = stage_move_to(&dst, &old).unwrap();
+    assert!(verified_move(&old, &new));
+    assert!(!verified_move(&old, &old));
+    fs::write(&old_json, b"changed").unwrap();
+    assert!(!verified_move(&old, &new));
+    cancel_staged_move(&new, &old);
+    assert!(!new.exists());
+    assert_eq!(fs::read(new.with_extension("json")).unwrap(), b"preferences");
+    assert_eq!(fs::read(&old_json).unwrap(), b"changed");
+    assert_eq!(fs::read(&old).unwrap(), b"program");
+    fs::remove_dir_all(dir).unwrap();
 }

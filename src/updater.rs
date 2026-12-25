@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::cmp::Ordering as CmpOrdering;
 use std::ffi::c_void;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -537,23 +537,14 @@ pub fn check_dir_writable(dir: &Path) -> Result<(), UpdateError> {
     let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let probe = dir.join(format!(".focuswindow_write_test_{pid}_{seq}.tmp"));
-    let write_res = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .and_then(|mut f| f.write_all(b"1"));
-    match write_res {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(_) => {
-            let _ = fs::remove_file(&probe);
-            Err(UpdateError::ReadOnlyDir(
-                "当前程序目录只读，无法自动更新，请前往发布页手动下载。".into(),
-            ))
-        }
-    }
+    let failed = |_| UpdateError::ReadOnlyDir(
+        "当前程序目录只读，无法自动更新，请前往发布页手动下载。".into(),
+    );
+    let mut file = File::create_new(&probe).map_err(failed)?;
+    let result = file.write_all(b"1");
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    result.map_err(failed)
 }
 
 // =========================================================================
@@ -1037,9 +1028,13 @@ where
     F: FnMut(u64, u64),
 {
     check_dir_writable(exe_dir)?;
-    let staged = exe_dir.join("focus.exe.new");
-    let _ = fs::remove_file(&staged);
-    let res = download_to_path(info, &staged, cancel, &mut on_progress);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UpdateError::Cancelled);
+    }
+    let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = exe_dir.join(format!("focus.exe.{}-{seq}.new", std::process::id()));
+    let file = File::create_new(&staged).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let res = download_to_path(info, &staged, file, cancel, &mut on_progress);
     if res.is_err() {
         let _ = fs::remove_file(&staged);
     }
@@ -1049,6 +1044,7 @@ where
 fn download_to_path<F>(
     info: &ReleaseInfo,
     dest: &Path,
+    file: File,
     cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> Result<(), UpdateError>
@@ -1079,7 +1075,6 @@ where
         } else {
             header_len
         };
-        let file = File::create(dest).map_err(|e| UpdateError::Io(e.to_string()))?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let mut hasher = Sha256::new()?;
         let mut downloaded = 0u64;
@@ -1234,23 +1229,6 @@ pub fn launch_moved_exe(
         cmd.push_str(&format_reattach_arg(reattach));
     }
     spawn_exe(exe_path, &cmd)
-}
-
-// 旧位置留下的程序与配置（已复制到新位置）在旧进程退出后删除；被占用时稍后重试。
-pub fn remove_moved_files(old_exe: &Path) {
-    for path in [old_exe.to_path_buf(), old_exe.with_extension("json")] {
-        if !path.exists() {
-            continue;
-        }
-        for attempt in 0..10 {
-            if fs::remove_file(&path).is_ok() {
-                break;
-            }
-            if attempt < 9 {
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        }
-    }
 }
 
 fn spawn_exe(exe_path: &Path, cmd: &str) -> Result<(), UpdateError> {
@@ -1724,19 +1702,26 @@ mod tests {
         assert_eq!(last_bytes, payload_len as u64);
         assert_eq!(fs::read(&staged).unwrap(), payload);
 
-        // 5) SHA-256 不匹配必须拒绝并立刻清理 .new 文件
+        fs::remove_file(&staged).unwrap();
+        let unrelated = dir.join("focus.exe.new");
+        fs::write(&unrelated, b"existing").unwrap();
+        let assert_clean = || {
+            assert_eq!(fs::read(&unrelated).unwrap(), b"existing");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        };
+        // 5) SHA-256 不匹配必须拒绝并立刻清理本次 .new 文件
         let mut bad_info = info.clone();
         bad_info.sha256 = Some("0".repeat(64));
         let err = download_and_verify(&bad_info, &dir, &cancel, |_, _| {}).unwrap_err();
         assert!(matches!(err, UpdateError::HashMismatch { .. }));
-        assert!(!dir.join("focus.exe.new").exists());
+        assert_clean();
 
         // 6) 文件大小不匹配必须拒绝并清理 .new
         let mut bad_size = info.clone();
         bad_size.asset_size = payload_len as u64 + 10;
         let err = download_and_verify(&bad_size, &dir, &cancel, |_, _| {}).unwrap_err();
         assert!(matches!(err, UpdateError::SizeMismatch { .. }));
-        assert!(!dir.join("focus.exe.new").exists());
+        assert_clean();
 
         // 7) 下载过程中通过 AtomicBool 取消必须清理 .new
         let cancel_mid = AtomicBool::new(false);
@@ -1747,7 +1732,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, UpdateError::Cancelled);
-        assert!(!dir.join("focus.exe.new").exists());
+        assert_clean();
 
         // 8) 非 PE64 响应即使大小/哈希匹配也必须被拒绝并清理 .new
         let bogus_hash = sha256_bytes(&vec![b'X'; 128]).unwrap();
@@ -1759,7 +1744,7 @@ mod tests {
         };
         let err = download_and_verify(&bad_pe, &dir, &cancel, |_, _| {}).unwrap_err();
         assert!(matches!(err, UpdateError::InvalidPe64(_)));
-        assert!(!dir.join("focus.exe.new").exists());
+        assert_clean();
 
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);

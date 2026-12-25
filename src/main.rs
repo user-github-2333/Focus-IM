@@ -695,6 +695,43 @@ impl App {
     }
 
     // 设置里的「保存并重启」：把程序与配置移到所选文件夹，从新位置重启并恢复已接入的窗口。
+    unsafe fn reattach_targets(&self) -> Vec<updater::ReattachTarget> {
+        self
+            .clients
+            .iter()
+            .filter(|c| c.embedded.is_some() && c.valid())
+            .map(|c| updater::ReattachTarget {
+                hwnd: c.hwnd as usize,
+                pid: c.pid,
+                start_time: c.start_time,
+            })
+            .collect()
+    }
+
+    unsafe fn restore_after_failed_relaunch(&mut self, targets: &[updater::ReattachTarget]) {
+        // 窗口可能只释放了一部分。严格匹配原窗口、进程和创建时间，不接入无关窗口。
+        for c in &mut self.clients {
+            if c.embedded.is_none() && c.valid()
+                && targets.iter().any(|t| t.matches(c.hwnd as usize, c.pid, c.start_time))
+                && c.attach(self.host).is_ok()
+            {
+                schedule_avatar_recheck_on_dock(c, Instant::now());
+            }
+        }
+        self.tray_flash.refresh_ids();
+        self.refresh_list();
+        self.layout();
+        self.probe_accounts();
+    }
+
+    unsafe fn set_pending_move(&mut self, target: Option<String>) {
+        let old = std::mem::replace(&mut self.settings.pending_move, target);
+        if let Err(e) = self.settings.save() {
+            self.settings.pending_move = old;
+            self.show_toast(format!("无法保存程序位置，原设置已保留：{e}"));
+        }
+    }
+
     unsafe fn move_program_now(&mut self, dir: &str) {
         let dir = match desktop::validate_move_target(std::path::Path::new(dir)) {
             Ok(dir) => dir,
@@ -706,20 +743,12 @@ impl App {
         let Ok(cur_exe) = std::env::current_exe() else {
             return;
         };
-        let reattach: Vec<updater::ReattachTarget> = self
-            .clients
-            .iter()
-            .filter(|c| c.embedded.is_some() && c.valid())
-            .map(|c| updater::ReattachTarget {
-                hwnd: c.hwnd as usize,
-                pid: c.pid,
-                start_time: c.start_time,
-            })
-            .collect();
+        let reattach = self.reattach_targets();
         self.save_window_rect();
         self.settings.remember(&self.clients);
-        self.settings.pending_move = None;
+        let pending = self.settings.pending_move.take();
         if let Err(e) = self.settings.save() {
+            self.settings.pending_move = pending;
             self.show_toast(format!("配置保存失败，已取消移动：{e}"));
             return;
         }
@@ -727,20 +756,27 @@ impl App {
         let new_exe = match desktop::stage_move_to(&dir, &cur_exe) {
             Ok(path) => path,
             Err(e) => {
+                if pending.is_some() {
+                    self.set_pending_move(pending);
+                }
                 self.show_toast(format!("无法把程序复制到新位置：{e}"));
                 return;
             }
         };
-        desktop::retarget_autostart(&cur_exe, &new_exe);
-        if !self.release() {
-            self.show_toast("有已嵌入窗口未能恢复，已取消移动。");
-            return;
-        }
-        let old_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
-        if let Err(e) =
-            updater::launch_moved_exe(&new_exe, old_pid, &cur_exe, false, &reattach)
-        {
-            self.show_toast(e.to_string());
+        let error = if self.release() {
+            updater::launch_moved_exe(&new_exe, std::process::id(), &cur_exe, false, &reattach)
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            Some("有已嵌入窗口未能恢复，已取消移动。".to_owned())
+        };
+        if let Some(message) = error {
+            desktop::cancel_staged_move(&new_exe, &cur_exe);
+            if pending.is_some() {
+                self.set_pending_move(pending);
+            }
+            self.restore_after_failed_relaunch(&reattach);
+            self.show_toast(message);
             return;
         }
         self.shutdown_for_relaunch();
@@ -790,7 +826,7 @@ impl App {
         if self.updating
             || matches!(
                 self.update_state,
-                UpdateState::Downloading { .. } | UpdateState::Applying(_)
+                UpdateState::Checking { .. } | UpdateState::Downloading { .. } | UpdateState::Applying(_)
             )
         {
             return;
@@ -911,7 +947,14 @@ impl App {
                     }
                 }
                 updater::WorkerEvent::DownloadDone { info, result } => {
-                    self.download_cancel = None;
+                    // 即使下载线程已返回成功，只要处理完成消息之前用户点过取消，就不能继续安装。
+                    if self.download_cancel.take().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        if let Ok(path) = result {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        self.update_state = UpdateState::Available(info);
+                        continue;
+                    }
                     match result {
                         Ok(staged_path) => {
                             if !self.updating {
@@ -965,54 +1008,35 @@ impl App {
             return;
         };
         self.updating = true;
-        let reattach: Vec<updater::ReattachTarget> = self
-            .clients
-            .iter()
-            .filter(|c| c.embedded.is_some() && c.valid())
-            .map(|c| updater::ReattachTarget {
-                hwnd: c.hwnd as usize,
-                pid: c.pid,
-                start_time: c.start_time,
-            })
-            .collect();
+        let reattach = self.reattach_targets();
         self.save_window_rect();
         self.settings.remember(&self.clients);
-        let _ = self.settings.save();
-        if !self.release() {
-            self.updating = false;
-            self.update_state = UpdateState::Error {
-                message: "有已嵌入窗口未能恢复，已取消原地更新。".into(),
-                release_url: info.html_url.clone(),
-                retry_info: Some(info),
-            };
-            self.redraw_host();
-            return;
-        }
-        let old_exe = match updater::replace_exe_files(&current_exe, &staged_path) {
-            Ok(old) => old,
-            Err(e) => {
-                self.updating = false;
-                self.update_state = UpdateState::Error {
-                    message: e.to_string(),
-                    release_url: info.html_url.clone(),
-                    retry_info: Some(info),
-                };
-                self.redraw_host();
-                self.show_toast(e.to_string());
-                return;
-            }
+        let result = if let Err(e) = self.settings.save() {
+            Err(format!("配置保存失败，已取消更新：{e}"))
+        } else if !self.release() {
+            self.restore_after_failed_relaunch(&reattach);
+            Err("有已嵌入窗口未能恢复，已取消原地更新。".to_owned())
+        } else {
+            updater::replace_exe_files(&current_exe, &staged_path)
+                .and_then(|old_exe| {
+                    updater::launch_updated_exe(&current_exe, std::process::id(), &reattach)
+                        .inspect_err(|_| updater::rollback_exe_files(&current_exe, &staged_path, &old_exe))
+                })
+                .map_err(|e| {
+                    self.restore_after_failed_relaunch(&reattach);
+                    e.to_string()
+                })
         };
-        let old_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
-        if let Err(e) = updater::launch_updated_exe(&current_exe, old_pid, &reattach) {
-            updater::rollback_exe_files(&current_exe, &staged_path, &old_exe);
+        if let Err(message) = result {
             self.updating = false;
+            let _ = std::fs::remove_file(&staged_path);
             self.update_state = UpdateState::Error {
-                message: e.to_string(),
+                message: message.clone(),
                 release_url: info.html_url.clone(),
                 retry_info: Some(info),
             };
             self.redraw_host();
-            self.show_toast(e.to_string());
+            self.show_toast(message);
             return;
         }
         self.shutdown_for_relaunch();
@@ -3545,16 +3569,7 @@ impl App {
             return;
         };
         let exe_str = exe.to_string_lossy().into_owned();
-        let reattach: Vec<updater::ReattachTarget> = self
-            .clients
-            .iter()
-            .filter(|c| c.embedded.is_some() && c.valid())
-            .map(|c| updater::ReattachTarget {
-                hwnd: c.hwnd as usize,
-                pid: c.pid,
-                start_time: c.start_time,
-            })
-            .collect();
+        let reattach = self.reattach_targets();
         let mut params = format!("--elevated-from {}", std::process::id());
         if !reattach.is_empty() {
             params.push_str(" --reattach ");
@@ -5030,20 +5045,20 @@ unsafe fn run_pending_modal(host: HWND) {
                                             Some(1) => APP.with(|cell| {
                                                 if let Ok(mut s) = cell.try_borrow_mut() {
                                                     if let Some(app) = s.as_mut() {
-                                                        app.settings.pending_move = Some(shown);
-                                                        app.save();
+                                                        app.set_pending_move(Some(shown));
                                                     }
                                                 }
                                             }),
-                                            _ => APP.with(|cell| {
+                                            Some(2) => APP.with(|cell| {
                                                 if let Ok(mut s) = cell.try_borrow_mut() {
                                                     if let Some(app) = s.as_mut() {
-                                                        if app.settings.pending_move.take().is_some() {
-                                                            app.save();
+                                                        if app.settings.pending_move.is_some() {
+                                                            app.set_pending_move(None);
                                                         }
                                                     }
                                                 }
                                             }),
+                                            _ => {}
                                         }
                                     }
                                 }
@@ -6030,11 +6045,9 @@ unsafe fn run() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let startup_args = updater::parse_startup_args(std::env::args());
     if let Some(moved) = startup_args.moved_from.clone() {
-        // 程序位置移动：等旧进程退出后，把开机自启改指新位置，再清理旧位置留下的程序与配置。
+        // 仅等待旧进程退出。创建新宿主成功后再接管开机自启和清理文件。
         if let Ok(exe) = std::env::current_exe() {
             updater::wait_old_process_and_cleanup(moved.pid, &exe);
-            desktop::retarget_autostart(&moved.exe, &exe);
-            updater::remove_moved_files(&moved.exe);
         }
     } else if let Some(old_pid) = startup_args.updated_from {
         if let Ok(exe) = std::env::current_exe() {
@@ -6060,7 +6073,6 @@ unsafe fn run() {
                 &cur_exe,
                 Some(std::ffi::OsStr::new(desktop::APP_EXE_NAME)),
             ) {
-                desktop::retarget_autostart(&cur_exe, &new_exe);
                 if updater::launch_moved_exe(
                     &new_exe,
                     windows_sys::Win32::System::Threading::GetCurrentProcessId(),
@@ -6072,8 +6084,9 @@ unsafe fn run() {
                 {
                     return;
                 }
+                desktop::cancel_staged_move(&new_exe, &cur_exe);
             }
-        } else {
+        } else if startup_args.moved_from.is_none() {
             desktop::migrate_legacy_autostart();
         }
     }
@@ -6145,6 +6158,9 @@ unsafe fn run() {
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
     );
     canvas.enable_dcomp_for_host(host);
+    if let (Some(moved), Ok(exe)) = (&startup_args.moved_from, std::env::current_exe()) {
+        desktop::finish_move(&moved.exe, &exe);
+    }
     let maximized = settings.maximized;
     let is_updated = startup_args.updated_from.is_some();
     let mut app = App::new(host, canvas, settings, startup_args);
