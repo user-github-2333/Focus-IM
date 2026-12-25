@@ -64,8 +64,9 @@ unsafe fn location(acc: &IAccessible) -> Option<(i32, i32, i32, i32)> {
 
 unsafe fn root_of(hwnd: HWND) -> Option<IAccessible> {
     let mut ptr: *mut core::ffi::c_void = null_mut();
-    // OBJID_CLIENT
-    AccessibleObjectFromWindow(WinHwnd(hwnd), 0xFFFF_FFFFu32, &IAccessible::IID, &mut ptr).ok()?;
+    // OBJID_CLIENT：客户端内容自己的可访问对象（润工作带启动参数后即为完整界面树）。
+    // 注意不能写成 OBJID_WINDOW(-1)，那只会拿到窗口框架的默认对象，没有内容。
+    AccessibleObjectFromWindow(WinHwnd(hwnd), 0xFFFF_FFFCu32, &IAccessible::IID, &mut ptr).ok()?;
     if ptr.is_null() {
         return None;
     }
