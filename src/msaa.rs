@@ -1,9 +1,7 @@
 // 飞书系（润工作 / 飞书 / Lark）未读数读取：系统 MSAA（IAccessible）接口。
 //
-// 润工作等 Chromium 类客户端带 --force-renderer-accessibility 启动后，「消息」视图左侧
-// 导航栏上的未读角标是一个可访问的静态文本节点，直接读取它的名称就是未读数。
-// 不截图、不调用 PrintWindow / WM_PRINT，也不读取会话列表或聊天内容；
-// 窗口停在屏幕外、宿主收进托盘时同样有效，对客户端 UI 线程几乎没有负担。
+// 润工作带 --force-renderer-accessibility 启动后，可在窗口隐藏时读取消息分组。
+// 只访问「消息」「未读」两行的文字，不读取会话内容或「标记」「@我」等分组的计数。
 use super::badge::Badge;
 use super::*;
 use std::mem::ManuallyDrop;
@@ -13,16 +11,15 @@ use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_DISPATCH, VT_I4,
 };
 use windows::Win32::UI::Accessibility::{
-    AccessibleChildren, AccessibleObjectFromWindow, IAccessible, ROLE_SYSTEM_GRAPHIC,
+    AccessibleChildren, AccessibleObjectFromWindow, IAccessible, ROLE_SYSTEM_DOCUMENT,
+    ROLE_SYSTEM_GRAPHIC,
     ROLE_SYSTEM_STATICTEXT,
 };
 
-// 「消息」图标在窗口内的位置（DIP）：左侧边栏约 180 DIP + 图标栏内 24 DIP，距顶部约 166 DIP。
-const TARGET_DIP: (i32, i32) = (204, 166);
-// 导航栏图标项的尺寸上限（DIP）：每个图标约 48×36 DIP，比它宽的不是图标项。
-const MAX_ITEM_DIP: (i32, i32) = (72, 64);
-// 导航栏容器的宽度上限（DIP）：细长的竖条。
-const MAX_RAIL_DIP: i32 = 72;
+// 润工作分组栏的图标横坐标约 204 DIP，前两行中心距顶部分别为 94、130 DIP。
+// 第三行 166 DIP 是「标记」。这里只定位前两行，不能把其它带数字的分组当成未读。
+const ICON_X: i32 = 204;
+const ROW_Y: [i32; 2] = [94, 130];
 // 定期从当前窗口重新定位，防止旧的 Chromium 节点虽可访问，内容却已不再更新。
 const REVALIDATE_AFTER: u8 = 12;
 
@@ -31,12 +28,12 @@ pub struct Reader {
     samples: Samples<Target>,
 }
 
-// 只缓存已验证的「消息」图标。窗口移动、缩放、切换页面后必须重新确认。
+// 只缓存已验证的两行分组。窗口移动、缩放、切换页面后必须重新确认。
 struct Target {
     root: IAccessible,
     bounds: (i32, i32, i32, i32),
     dpi: i32,
-    item: IAccessible,
+    rows: [IAccessible; 2],
 }
 
 struct Samples<T> {
@@ -51,7 +48,7 @@ impl<T> Samples<T> {
         Self { cached: None, age: 0, empty_pending: false, empty_confirmed: false }
     }
 
-    // None 是未知，不投递。只有两次独立定位都确认图标存在且没有角标，才清零。
+    // None 是未知，不投递。只有两次独立定位都确认两行都没有角标，才清零。
     fn sample(
         &mut self,
         reuse: impl FnOnce(&T) -> Option<Badge>,
@@ -179,35 +176,93 @@ impl Node {
             && y >= self.t && y < self.t.saturating_add(self.h)
     }
 
-    fn small(&self, dpi: i32) -> bool {
-        self.w <= scale(MAX_ITEM_DIP.0, dpi) && self.h <= scale(MAX_ITEM_DIP.1, dpi)
-    }
 }
 
-// 只读取已确认图标内的小型静态文本，不扫其它导航项。接口错误、未知文本都保留旧值。
-unsafe fn find_badge(acc: &IAccessible, depth: u8, dpi: i32) -> Option<Badge> {
-    if role(acc)? == ROLE_SYSTEM_STATICTEXT {
-        return parse_badge_name(&acc.get_accName(&child_id(0)).ok()?.to_string());
-    }
-    let kids = children(acc, 12)?;
-    if depth == 0 && !kids.is_empty() {
+// 缩进、展开/折叠及 Windows 缩放会改变行宽和绝对坐标，行的中心和高度必须匹配。
+fn row_slot(top: i32, height: i32, dpi: i32) -> Option<usize> {
+    if !(scale(30, dpi)..=scale(42, dpi)).contains(&height) {
         return None;
     }
-    for child in kids {
-        let node = Node::from_acc(child)?;
-        if !node.small(dpi) {
-            return None;
-        }
-        let badge = find_badge(&node.acc, depth - 1, dpi)?;
-        if badge != Badge::None {
-            return Some(badge);
-        }
-    }
-    Some(Badge::None)
+    ROW_Y.iter().position(|&y| (top + height / 2 - scale(y, dpi)).abs() <= scale(5, dpi))
 }
 
-fn target_point((l, t, _, _): (i32, i32, i32, i32), dpi: i32) -> (i32, i32) {
-    (l + scale(TARGET_DIP.0, dpi), t + scale(TARGET_DIP.1, dpi))
+fn icon_point((l, t, _, _): (i32, i32, i32, i32), dpi: i32, slot: usize) -> (i32, i32) {
+    (l + scale(ICON_X, dpi), t + scale(ROW_Y[slot], dpi))
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Group { Messages, Unread }
+
+#[derive(Default)]
+struct Row {
+    graphic: bool,
+    label: Option<Group>,
+    badge: Option<Badge>,
+}
+
+impl Row {
+    fn text(&mut self, name: &str) -> Option<()> {
+        let label = match name.trim() {
+            "消息" | "Messages" => Group::Messages,
+            "未读" | "Unread" => Group::Unread,
+            other => {
+                let badge = parse_badge_name(other)?;
+                if self.badge.replace(badge).is_some() {
+                    return None;
+                }
+                return Some(());
+            }
+        };
+        if self.label.replace(label).is_some() {
+            return None;
+        }
+        Some(())
+    }
+
+    // 展开时必须有白名单中的名称。折叠时没有名称，只接受标准位置的两个图标。
+    fn finish(self, slot: usize, compact: bool) -> Option<(Group, Badge)> {
+        if !self.graphic {
+            return None;
+        }
+        let group = match self.label {
+            Some(group) => group,
+            None if compact => *[Group::Messages, Group::Unread].get(slot)?,
+            None => return None,
+        };
+        Some((group, self.badge.unwrap_or(Badge::None)))
+    }
+
+    unsafe fn collect(&mut self, parent: &Node, point: (i32, i32), depth: u8) -> Option<()> {
+        let kids = children(&parent.acc, 12)?;
+        if depth == 0 && !kids.is_empty() {
+            return None;
+        }
+        for acc in kids {
+            let node = Node::from_acc(acc)?;
+            match role(&node.acc)? {
+                ROLE_SYSTEM_GRAPHIC => self.graphic |= node.contains(point),
+                ROLE_SYSTEM_STATICTEXT => {
+                    self.text(&node.acc.get_accName(&child_id(0)).ok()?.to_string())?;
+                }
+                _ => self.collect(&node, point, depth - 1)?,
+            }
+        }
+        Some(())
+    }
+}
+
+fn group_badge(rows: [(Group, Badge); 2]) -> Option<Badge> {
+    use Group::*;
+    let (messages, unread) = match rows {
+        [(Messages, m), (Unread, u)] | [(Unread, u), (Messages, m)] => (m, u),
+        _ => return None,
+    };
+    // 两行可能指向相同的会话，优先使用「未读」数字，绝不叠加。
+    match (messages, unread) {
+        (_, Badge::Count(n)) | (Badge::Count(n), _) => Some(Badge::Count(n)),
+        (Badge::Dot, _) | (_, Badge::Dot) => Some(Badge::Dot),
+        _ => Some(Badge::None),
+    }
 }
 
 impl Target {
@@ -215,57 +270,59 @@ impl Target {
         if self.dpi != dpi || location(&self.root)? != self.bounds {
             return None;
         }
-        let point = target_point(self.bounds, dpi);
-        let item = Node::from_acc(self.item.clone())?;
-        if !item.small(dpi) || !item.contains(point) {
+        let first = Node::from_acc(self.rows[0].clone())?;
+        let second = Node::from_acc(self.rows[1].clone())?;
+        if first.l != second.l || first.w != second.w {
             return None;
         }
-        let mut graphic = false;
-        let mut siblings = Vec::new();
-        for acc in children(&item.acc, 12)? {
-            let node = Node::from_acc(acc)?;
-            if !node.small(dpi) {
+        let compact = (scale(40, dpi)..=scale(64, dpi)).contains(&first.w);
+        if !compact && !(scale(100, dpi)..=scale(240, dpi)).contains(&first.w) {
+            return None;
+        }
+        let read_row = |node: &Node, slot: usize| {
+            let point = icon_point(self.bounds, dpi, slot);
+            if !node.contains(point) || row_slot(node.t - self.bounds.1, node.h, dpi) != Some(slot) {
                 return None;
             }
-            if role(&node.acc)? == ROLE_SYSTEM_GRAPHIC && node.contains(point) {
-                graphic = true;
-            } else {
-                siblings.push(node);
-            }
-        }
-        if !graphic {
-            return None;
-        }
-        for node in siblings {
-            let badge = find_badge(&node.acc, 3, dpi)?;
-            if badge != Badge::None {
-                return Some(badge);
-            }
-        }
-        Some(Badge::None)
+            let mut row = Row::default();
+            row.collect(node, point, 5)?;
+            row.finish(slot, compact)
+        };
+        group_badge([read_row(&first, 0)?, read_row(&second, 1)?])
     }
 
-    // 每次定位都重新取得根节点及其屏幕坐标。收进托盘后左上角通常会变成负坐标。
+    // 重新读取根坐标，沿消息文档中包含第一行图标的路径下降，找到两行的共同父节点。
+    // 其它行只取矩形用于排除，绝不进入其子树查找数字。
     unsafe fn locate(hwnd: HWND, dpi: i32) -> Option<(Self, Badge)> {
         let root = root_of(hwnd)?;
         let bounds = location(&root)?;
-        let point = target_point(bounds, dpi);
+        let point = icon_point(bounds, dpi, 0);
         let mut cur = Node::from_acc(root.clone())?;
-        let mut in_rail = false;
+        let mut in_document = false;
         for _ in 0..40 {
-            let next = children(&cur.acc, 600)?.into_iter()
+            let kids: Vec<_> = children(&cur.acc, 100)?.into_iter()
                 .filter_map(|acc| Node::from_acc(acc))
-                .filter(|n| n.contains(point))
+                .collect();
+            if in_document && cur.w <= scale(240, dpi) && cur.h >= scale(72, dpi) {
+                let find = |slot: usize| kids.iter().find(|n| {
+                    n.contains(icon_point(bounds, dpi, slot))
+                        && row_slot(n.t - bounds.1, n.h, dpi) == Some(slot)
+                });
+                if let (Some(m), Some(u)) = (find(0), find(1)) {
+                    let rows = [m.acc.clone(), u.acc.clone()];
+                    let target = Self { root, bounds, dpi, rows };
+                    let badge = target.read(dpi)?;
+                    return Some((target, badge));
+                }
+            }
+            cur = kids.into_iter().filter(|n| n.contains(point))
                 .min_by_key(|n| i64::from(n.w) * i64::from(n.h))?;
-            if next.w <= scale(MAX_RAIL_DIP, dpi) && next.h >= scale(240, dpi) {
-                in_rail = true;
+            if !in_document && role(&cur.acc)? == ROLE_SYSTEM_DOCUMENT {
+                in_document = cur.acc.get_accName(&child_id(0)).ok()?.to_string() == "messenger";
+                if !in_document {
+                    return None;
+                }
             }
-            if in_rail && cur.small(dpi) && role(&next.acc)? == ROLE_SYSTEM_GRAPHIC {
-                let target = Self { root, bounds, dpi, item: cur.acc };
-                let badge = target.read(dpi)?;
-                return Some((target, badge));
-            }
-            cur = next;
         }
         None
     }
@@ -301,10 +358,57 @@ mod tests {
     }
 
     #[test]
-    fn target_is_relative_to_the_current_window() {
-        assert_eq!(target_point((395, 56, 1340, 964), 120), (650, 264));
-        assert_eq!(target_point((-1874, 0, 1810, 1020), 120), (-1619, 208));
-        assert_eq!(target_point((0, 0, 1000, 720), 96), (204, 166));
+    fn first_two_rows_are_relative_to_the_window_and_exclude_marked() {
+        assert_eq!(icon_point((395, 56, 1340, 964), 120, 0), (650, 174));
+        assert_eq!(icon_point((-1874, 0, 1810, 1020), 120, 1), (-1619, 163));
+        for dpi in [96, 120, 144, 192] {
+            for (top, expected) in [(76, Some(0)), (112, Some(1)), (148, None), (184, None)] {
+                assert_eq!(row_slot(scale(top, dpi), scale(36, dpi), dpi), expected);
+            }
+        }
+    }
+
+    fn row(slot: usize, compact: bool, texts: &[&str]) -> Option<(Group, Badge)> {
+        let mut r = Row { graphic: true, ..Row::default() };
+        for text in texts {
+            r.text(text)?;
+        }
+        r.finish(slot, compact)
+    }
+
+    #[test]
+    fn marked_thirteen_is_not_unread_in_expanded_or_compact_layout() {
+        use Badge::{Count, None as Empty};
+        for compact in [false, true] {
+            let mut rows = Vec::new();
+            for (top, label, count) in [(95, "消息", ""), (140, "未读", ""), (185, "标记", "13")] {
+                if let Some(slot) = row_slot(top, 45, 120) {
+                    let mut texts = if compact { vec![] } else { vec![label] };
+                    if !count.is_empty() { texts.push(count); }
+                    rows.push(row(slot, compact, &texts).unwrap());
+                }
+            }
+            assert_eq!(group_badge(rows.try_into().unwrap()), Some(Empty));
+            assert_eq!(row(0, compact, &["标记", "13"]), None);
+            assert_eq!(row(1, compact, &["@我", "5"]), None);
+            assert_eq!(row(2, compact, &["13"]), None);
+        }
+        assert_eq!(row(1, false, &["13"]), None);
+        assert_eq!(row(1, true, &["13"]), Some((Group::Unread, Count(13))));
+    }
+
+    #[test]
+    fn unread_count_wins_and_is_never_added_to_messages() {
+        let read = |left: &[&str], right: &[&str], compact| {
+            group_badge([row(0, compact, left)?, row(1, compact, right)?])
+        };
+        assert_eq!(read(&["消息"], &["未读", "3"], false), Some(Badge::Count(3)));
+        assert_eq!(read(&["消息", "5"], &["未读", "3"], false), Some(Badge::Count(3)));
+        assert_eq!(read(&["消息", "2"], &["未读"], false), Some(Badge::Count(2)));
+        assert_eq!(read(&["消息"], &["标记", "13"], false), None);
+        assert_eq!(read(&["未读", "1"], &["未读", "3"], false), None);
+        assert_eq!(read(&[], &["99+"], true), Some(Badge::Count(99)));
+        assert_eq!(read(&["1"], &[], true), Some(Badge::Count(1)));
     }
 
     #[test]
