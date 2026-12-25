@@ -293,7 +293,7 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            // 有 DWM 时用近透明 layered 子窗透出微信原生 ×；无 DWM 的隔离桌面回退自绘匹配 ×。
+            // 有 DWM 时用近透明 layered 子窗透出客户端原生 ×；无 DWM 的隔离桌面回退自绘匹配 ×。
             if GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
                 paint_close_overlay_fallback(w, dc);
             }
@@ -316,7 +316,7 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
             DefWindowProcW(w, m, wp, lp)
         }
         WM_LBUTTONUP => {
-            // 命中微信自带 × 区域：仅通知宿主自身收至 Focus 托盘，绝不把点击透传给微信。
+            // 命中微信 / 飞书系自带 × 区域：仅通知宿主自身收至 Focus 托盘，绝不把点击透传给客户端。
             let host = GetPropW(w, OVERLAY_HOST_PROP) as HWND;
             if !host.is_null() && IsWindow(host) != 0 {
                 PostMessageW(host, WM_CLOSE, 0, 0);
@@ -424,6 +424,12 @@ unsafe fn ensure_overlay_class() -> *const u16 {
         RegisterClassW(&wc);
     });
     OVERLAY_CLASS
+}
+
+// 微信与飞书系（润工作 / 飞书 / Lark）的右上角 × 由覆盖层拦截，仅通知宿主收至托盘，
+// 避免客户端自行隐藏后被迫脱离嵌入、失去未读检测。
+fn uses_close_overlay(kind: Kind) -> bool {
+    matches!(kind, Kind::WeChat | Kind::Feishu)
 }
 
 unsafe fn create_close_overlay(pane: HWND, host: HWND) -> HWND {
@@ -1830,7 +1836,7 @@ impl Client {
                 );
                 saved.attached_at = GetTickCount64();
                 saved.edge_overlay = create_edge_overlay(pane);
-                if self.kind == Kind::WeChat {
+                if uses_close_overlay(self.kind) {
                     saved.overlay = create_close_overlay(pane, host);
                 }
                 self.generation = next_generation();
@@ -2646,10 +2652,10 @@ impl Client {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
-    // 微信关闭覆盖窗：贴在 pane 客户区右上角 × 区域之上，只在宿主可见、当前窗口未停靠时显示。
+    // 微信 / 飞书系关闭覆盖窗：贴在 pane 客户区右上角 × 区域之上，只在宿主可见、当前窗口未停靠时显示。
     unsafe fn sync_close_overlay(&self, visible: bool) {
         let Some(e) = &self.embedded else { return };
-        if self.kind != Kind::WeChat || e.overlay.is_null() || IsWindow(e.overlay) == 0 {
+        if !uses_close_overlay(self.kind) || e.overlay.is_null() || IsWindow(e.overlay) == 0 {
             return;
         }
         let show = visible
@@ -5567,6 +5573,11 @@ fn pane_focus_gpu_debounce_and_post_click_release_guards() {
     assert!(should_park_feishu(false, true));
     assert!(should_park_feishu(true, false));
     assert!(should_park_feishu(false, false));
+    // 微信与飞书系共用右上角关闭覆盖层，点击 × 只收宿主托盘，不把客户端脱离到原生托盘。
+    assert!(uses_close_overlay(Kind::WeChat));
+    assert!(uses_close_overlay(Kind::Feishu));
+    assert!(!uses_close_overlay(Kind::Qq));
+    assert!(!uses_close_overlay(Kind::DingTalk));
 
     // post_client_click 投递 WM_LBUTTONUP 前五项复查及 DOWN 后配对释放决策。
     assert!(allow_post_click_release(true, true, true, true, true));

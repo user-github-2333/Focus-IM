@@ -1693,14 +1693,26 @@ impl App {
                 );
             }
             client::ControlAction::Close => {
-                let is_wechat = self.clients.get(i).is_some_and(|c| c.kind == Kind::WeChat);
-                if is_wechat {
+                let kind = self.clients.get(i).map(|c| c.kind);
+                if kind == Some(Kind::WeChat) {
                     // 微信自带 × 由覆盖窗拦截；若仍检测到微信自身隐藏，统一把宿主收至 Focus 托盘，保持嵌入不脱离。
                     if self.clients.get(i).is_some_and(|c| IsWindow(c.hwnd) != 0) {
                         self.control_guard = Some(Instant::now());
                         PostMessageW(self.host, WM_CLOSE, 0, 0);
                         return true;
                     }
+                } else if kind == Some(Kind::Feishu)
+                    && self.clients.get(i).is_some_and(|c| IsWindow(c.hwnd) != 0)
+                {
+                    // 飞书系（润工作 / 飞书 / Lark）正常点击 × 已由覆盖窗拦截；若窗口仍自行隐藏
+                    // （如 Alt+F4 等路径），恢复其显示并仅把宿主收至 Focus 托盘，保持嵌入与未读检测，
+                    // 不再像 QQ/钉钉那样脱离到原生托盘。
+                    self.control_guard = Some(Instant::now());
+                    if GetWindowLongW(self.clients[i].hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+                        ShowWindowAsync(self.clients[i].hwnd, SW_SHOW);
+                    }
+                    PostMessageW(self.host, WM_CLOSE, 0, 0);
+                    return true;
                 } else if self
                     .clients
                     .get(i)
