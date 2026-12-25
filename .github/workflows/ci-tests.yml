@@ -48,8 +48,9 @@ jobs:
         shell: bash
         run: cargo test --release --locked --bin FocusWindow
 
+      # 两步互不拦截：旧提交可能带着失败的单测，仍需要看到它的集成测试结果。
       - name: Integration tests (isolated desktop, serial)
-        if: ${{ inputs.integration }}
+        if: ${{ always() && inputs.integration }}
         shell: bash
         run: cargo test --release --locked --test desktop -- --test-threads=1
 
