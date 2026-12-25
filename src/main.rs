@@ -1709,13 +1709,11 @@ impl App {
                 } else if kind == Some(Kind::Feishu)
                     && self.clients.get(i).is_some_and(|c| IsWindow(c.hwnd) != 0)
                 {
-                    // 飞书系（润工作 / 飞书 / Lark）正常点击 × 已由覆盖窗拦截；若窗口仍自行隐藏
-                    // （如 Alt+F4 等路径），恢复其显示并仅把宿主收至 Focus 托盘，保持嵌入与未读检测，
-                    // 不再像 QQ/钉钉那样脱离到原生托盘。
+                    // 飞书系（润工作 / 飞书 / Lark）正常点击 × 已由顶层关闭热区拦截；若客户端仍自行隐藏
+                    // （如原生标题栏按钮等路径），这里只把宿主收至 Focus 托盘，不抢在宿主隐藏前异步重显
+                    // 客户端（否则 Chromium 会在隐藏的根窗口下完成显示、恢复宿主后残留白屏）。
+                    // 恢复宿主时由 fit_child 在可见根窗口下重新显示客户端并触发重绘。
                     self.control_guard = Some(Instant::now());
-                    if GetWindowLongW(self.clients[i].hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
-                        ShowWindowAsync(self.clients[i].hwnd, SW_SHOW);
-                    }
                     PostMessageW(self.host, WM_CLOSE, 0, 0);
                     return true;
                 } else if self
@@ -2832,6 +2830,9 @@ impl App {
             c.fit_child();
         }
         self.sync_client_positions();
+        for c in &self.clients {
+            c.refresh_close_hover();
+        }
         self.save_window_rect();
     }
 
@@ -4089,6 +4090,10 @@ impl App {
                 {
                     self.layout_inner(false);
                 }
+                let active_idx = self.active_index();
+                for (i, c) in self.clients.iter().enumerate() {
+                    c.resync_close_overlay(active_idx == Some(i));
+                }
                 if self.focus_current_client(true) {
                     return Some(0);
                 }
@@ -4183,11 +4188,14 @@ impl App {
                     }
                 }
             }
-            WM_MOVE if !self.resizing && self.client_drag.is_none() && IsIconic(w) == 0 => {
+            WM_MOVE if !self.resizing && IsIconic(w) == 0 => {
+                // 关闭热区是宿主拥有的顶层弹窗，不随宿主自动移动；拖动中也要跟随宿主位置。
                 for c in &self.clients {
                     c.refresh_close_hover();
                 }
-                self.sync_client_positions();
+                if self.client_drag.is_none() {
+                    self.sync_client_positions();
+                }
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
@@ -4279,6 +4287,9 @@ impl App {
                             }));
                     if cur_focus != w && !focus_hung {
                         SetFocus(w);
+                    }
+                    for c in &self.clients {
+                        c.clear_close_hover();
                     }
                     self.deactivate_all();
                     let has_blocked_child = self.has_blocked_hidden_client();

@@ -183,6 +183,7 @@ const OVERLAY_HOST_PROP: *const u16 = w!("FocusWindow.CloseOverlayHost");
 const OVERLAY_LAYERED_PROP: *const u16 = w!("FocusWindow.CloseOverlayLayered");
 const OVERLAY_HOVER_PROP: *const u16 = w!("FocusWindow.CloseOverlayHover");
 const OVERLAY_POPUP_PROP: *const u16 = w!("FocusWindow.CloseOverlayPopup");
+const OVERLAY_PANE_PROP: *const u16 = w!("FocusWindow.CloseOverlayPane");
 const CLOSE_CHIP_W_DIP: f32 = 30.0;
 const CLOSE_CHIP_H_DIP: f32 = 26.0;
 const CLOSE_CHIP_RADIUS_DIP: f32 = 8.0;
@@ -239,7 +240,7 @@ fn edge_resize_cursor(ht: u32) -> Option<*const u16> {
 }
 
 unsafe fn edge_overlay_ht(w: HWND, lp: isize) -> Option<usize> {
-    let pane = GetParent(w);
+    let pane = overlay_pane(w);
     if pane.is_null() {
         return None;
     }
@@ -266,7 +267,7 @@ unsafe fn edge_overlay_nclbuttondown(w: HWND, wp: usize, lp: isize) -> Option<is
     if edge_resize_cursor(wp as u32).is_none() {
         return None;
     }
-    let pane = GetParent(w);
+    let pane = overlay_pane(w);
     let host = GetParent(pane);
     if host.is_null() || IsWindow(host) == 0 {
         return None;
@@ -783,33 +784,36 @@ fn uses_close_overlay(kind: Kind) -> bool {
 unsafe fn create_close_overlay(pane: HWND, host: HWND) -> HWND {
     let class = ensure_overlay_class();
     let inst = GetModuleHandleW(null());
+    // 关闭热区必须是宿主拥有的顶层无激活分层弹窗，而不是 pane 的兄弟子窗：
+    // Chromium/Electron 客户端会自行把自身提升到兄弟子窗顶层，曾把子窗覆盖层压在下面，
+    // 导致点击实际落到客户端自带 ×，客户端自行隐藏后恢复宿主出现白屏。
     let mut overlay = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         class,
         null(),
-        WS_CHILD | WS_CLIPSIBLINGS,
+        WS_POPUP | WS_CLIPSIBLINGS,
         0,
         0,
         1,
         1,
-        pane,
+        host,
         null_mut(),
         inst,
         null(),
     );
     let mut layered = !overlay.is_null();
     if overlay.is_null() {
-        // 隔离桌面等无 DWM 环境不支持 layered 子窗，回退普通子窗自绘 ×。
+        // 隔离桌面等无 DWM 环境不支持 layered 弹窗，回退普通弹窗自绘 ×。
         overlay = CreateWindowExW(
-            WS_EX_NOACTIVATE,
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class,
             null(),
-            WS_CHILD | WS_CLIPSIBLINGS,
+            WS_POPUP | WS_CLIPSIBLINGS,
             0,
             0,
             1,
             1,
-            pane,
+            host,
             null_mut(),
             inst,
             null(),
@@ -829,6 +833,8 @@ unsafe fn create_close_overlay(pane: HWND, host: HWND) -> HWND {
         }
     }
     SetPropW(overlay, OVERLAY_HOST_PROP, host as HANDLE);
+    SetPropW(overlay, OVERLAY_PANE_PROP, pane as HANDLE);
+    SetPropW(pane, OVERLAY_PANE_PROP, overlay as HANDLE);
     overlay
 }
 
@@ -849,11 +855,26 @@ unsafe fn find_child_class(pane: HWND, wanted: &str) -> HWND {
 }
 
 unsafe fn find_close_overlay(pane: HWND) -> HWND {
-    find_child_class(pane, "FocusWindow.CloseOverlay")
+    let overlay = GetPropW(pane, OVERLAY_PANE_PROP) as HWND;
+    if !overlay.is_null() && IsWindow(overlay) != 0 {
+        overlay
+    } else {
+        null_mut()
+    }
 }
 
 unsafe fn find_edge_overlay(pane: HWND) -> HWND {
     find_child_class(pane, "FocusWindow.EdgeOverlay")
+}
+
+// 关闭热区是顶层弹窗，记录所属 pane；边缘覆盖子窗没有该属性，直接取父窗口。
+unsafe fn overlay_pane(w: HWND) -> HWND {
+    let pane = GetPropW(w, OVERLAY_PANE_PROP) as HWND;
+    if !pane.is_null() && IsWindow(pane) != 0 {
+        pane
+    } else {
+        GetParent(w)
+    }
 }
 
 // 取 pane 下真正的客户端子窗（跳过关闭覆盖窗），供点击聚焦判断使用。
@@ -871,6 +892,42 @@ unsafe fn pane_client_child(pane: HWND) -> HWND {
         child = GetWindow(child, GW_HWNDNEXT);
     }
     null_mut()
+}
+
+// 关闭热区矩形：pane 客户区右上角 44×40 DIP；pane 过小时不显示，避免遮住主体内容。
+fn close_overlay_rect(
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+    dpi: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let dpi = dpi.max(96);
+    let bw = ui::scale(WECHAT_CLOSE_BTN_W_DIP, dpi);
+    let bh = ui::scale(WECHAT_CLOSE_BTN_H_DIP, dpi);
+    if width <= bw || height <= bh {
+        return None;
+    }
+    Some((origin_x + width - bw, origin_y, bw, bh))
+}
+
+// 关闭热区屏幕坐标：随宿主移动/缩放实时重算。
+unsafe fn close_overlay_screen_rect(pane: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut pane_client = RECT::default();
+    if GetClientRect(pane, &mut pane_client) == 0 {
+        return None;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    if ClientToScreen(pane, &mut origin) == 0 {
+        return None;
+    }
+    close_overlay_rect(
+        origin.x,
+        origin.y,
+        pane_client.right,
+        pane_client.bottom,
+        GetDpiForWindow(pane) as i32,
+    )
 }
 
 unsafe fn overlay_hit_click(pane: HWND, lp: isize) -> bool {
@@ -2345,6 +2402,9 @@ impl Client {
                 }
             }
         }
+        if !e.overlay.is_null() && IsWindow(e.overlay) != 0 {
+            DestroyWindow(e.overlay);
+        }
         DestroyWindow(e.pane);
         if !e.surface.is_null() && IsWindow(e.surface) != 0 {
             DestroyWindow(e.surface);
@@ -2409,6 +2469,9 @@ impl Client {
         if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
             taskbar.set_tab(self.hwnd, true);
         }
+        if !e.overlay.is_null() && IsWindow(e.overlay) != 0 {
+            DestroyWindow(e.overlay);
+        }
         DestroyWindow(e.pane);
         if !e.surface.is_null() && IsWindow(e.surface) != 0 {
             DestroyWindow(e.surface);
@@ -2428,20 +2491,39 @@ impl Client {
     pub fn hidden_by_close(&self) -> bool {
         self.embedded.as_ref().is_some_and(|e| e.hidden_by_close)
     }
-    // 宿主隐藏或最小化时主动收起顶层悬停按钮，避免它留在屏幕最上层遮挡其它窗口。
+    // 宿主隐藏或最小化时主动收起顶层关闭热区与悬停按钮，避免它留在屏幕最上层遮挡其它窗口。
     pub unsafe fn clear_close_hover(&self) {
         if let Some(e) = &self.embedded {
             if !e.overlay.is_null() && IsWindow(e.overlay) != 0 {
                 reset_close_overlay_hover(e.overlay);
+                if IsWindowVisible(e.overlay) != 0 {
+                    ShowWindow(e.overlay, SW_HIDE);
+                }
             }
         }
     }
-    // 宿主顶层移动时子窗不一定会收到 WM_MOVE，悬停中由宿主调用它把弹出按钮同步到新的屏幕位置。
+    // 宿主顶层移动时顶层关闭热区不会随子窗移动，由宿主调用它把热区与悬停按钮同步到新的屏幕位置。
     pub unsafe fn refresh_close_hover(&self) {
         if let Some(e) = &self.embedded {
-            if !e.overlay.is_null() && IsWindow(e.overlay) != 0 {
+            if !e.overlay.is_null()
+                && IsWindow(e.overlay) != 0
+                && IsWindowVisible(e.overlay) != 0
+                && IsWindowVisible(e.pane) != 0
+                && !e.parked
+            {
+                if let Some((x, y, w, h)) = close_overlay_screen_rect(e.pane) {
+                    SetWindowPos(
+                        e.overlay,
+                        null_mut(),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                    );
+                }
                 let state = close_overlay_state(e.overlay);
-                if state > 0 && IsWindowVisible(e.overlay) != 0 {
+                if state > 0 {
                     show_close_hover_popup(e.overlay, state >= 2);
                 }
             }
@@ -2728,11 +2810,19 @@ impl Client {
         if self.kind == Kind::Qq && self.classic_mode_while_embedded() {
             return true;
         }
-        // 兜底：若微信自身清除了 WS_VISIBLE（非覆盖窗路径），宿主可见时异步恢复显示，避免恢复宿主后空白。
-        if self.kind == Kind::WeChat
+        // 兜底：若微信 / 飞书系自身清除了 WS_VISIBLE（非覆盖窗路径），宿主可见且已迁回时
+        // 才异步恢复显示，避免在隐藏根窗口下重显 Chromium 客户端导致恢复宿主后白屏。
+        if matches!(self.kind, Kind::WeChat | Kind::Feishu)
+            && !self.parked()
             && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0
         {
             ShowWindowAsync(self.hwnd, SW_SHOW);
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         }
         if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
@@ -2893,6 +2983,7 @@ impl Client {
             return;
         }
         if resizing && !active {
+            self.sync_close_overlay(false);
             self.sync_edge_overlay(false, false);
             return;
         }
@@ -2938,7 +3029,8 @@ impl Client {
         );
         self.sync_edge_overlay(active, visible);
         self.fit_child();
-        self.sync_close_overlay(true);
+        // 只有当前活动账号显示关闭热区，避免非活动账号的顶层热区盖住活动面板右上角。
+        self.sync_close_overlay(active);
     }
     // 嵌入区边缘缩放覆盖层：覆盖宿主上/右/下外边缘 6 DIP 环（含右上/右下角 12 DIP 识别），
     // 位于微信关闭覆盖窗之下、客户端之上，仅当前活动客户端可见且宿主非最大化时显示。
@@ -3013,8 +3105,8 @@ impl Client {
             }
             return;
         }
-        // 客户端可能原生把自身提升到兄弟顶层；每次布局恢复边缘层在客户窗之上，
-        // 微信关闭层随后由 sync_close_overlay 置顶，保持 关闭层 > 边缘层 > 客户窗。
+        // 客户端可能原生把自身提升到兄弟顶层；每次布局恢复边缘层在客户窗之上。
+        // 关闭热区是宿主拥有的顶层弹窗，不参与这里的兄弟子窗 Z 序。
         SetWindowPos(
             e.edge_overlay,
             HWND_TOP,
@@ -3025,46 +3117,59 @@ impl Client {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
-    // 微信 / 飞书系关闭覆盖窗：贴在 pane 客户区右上角 × 区域之上，只在宿主可见、当前窗口未停靠时显示。
+    // 微信 / 飞书系关闭热区：宿主拥有的顶层无激活弹窗，贴在 pane 客户区右上角 × 区域之上，
+    // 只在宿主可见、当前窗口未停靠时显示；不参与客户端兄弟子窗的 Z 序竞争。
     unsafe fn sync_close_overlay(&self, visible: bool) {
         let Some(e) = &self.embedded else { return };
         if !uses_close_overlay(self.kind) || e.overlay.is_null() || IsWindow(e.overlay) == 0 {
             return;
         }
+        let host = GetParent(e.pane);
         let show = visible
             && !e.parked
             && !e.hidden_by_close
             && self.valid()
-            && IsWindowVisible(e.pane) != 0;
-        if !show {
+            && !host.is_null()
+            && IsWindowVisible(e.pane) != 0
+            && IsWindowVisible(host) != 0;
+        let rect = if show {
+            close_overlay_screen_rect(e.pane)
+        } else {
+            None
+        };
+        let Some((x, y, bw, bh)) = rect else {
+            reset_close_overlay_hover(e.overlay);
             if IsWindowVisible(e.overlay) != 0 {
                 ShowWindow(e.overlay, SW_HIDE);
             }
             return;
-        }
-        let mut pane_client = RECT::default();
-        if GetClientRect(e.pane, &mut pane_client) == 0 {
-            return;
-        }
-        let (width, height) = (pane_client.right, pane_client.bottom);
-        let dpi = GetDpiForWindow(e.pane).max(96) as i32;
-        let bw = ui::scale(WECHAT_CLOSE_BTN_W_DIP, dpi);
-        let bh = ui::scale(WECHAT_CLOSE_BTN_H_DIP, dpi);
-        if width <= bw || height <= bh {
-            if IsWindowVisible(e.overlay) != 0 {
-                ShowWindow(e.overlay, SW_HIDE);
-            }
-            return;
-        }
+        };
+        // 紧贴宿主之上：宿主置顶时插在宿主自身之后；否则插在宿主上方最近一个
+        // 非置顶窗口之后（即其下方），这样热区始终高于宿主，又不会盖住其它应用。
+        let host_topmost = (GetWindowLongW(host, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
+        let above = GetWindow(host, GW_HWNDPREV);
+        let insert_after = if host_topmost {
+            host
+        } else if !above.is_null()
+            && (GetWindowLongW(above, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) == 0
+        {
+            above
+        } else {
+            null_mut()
+        };
         SetWindowPos(
             e.overlay,
-            HWND_TOP,
-            width - bw,
-            0,
+            insert_after,
+            x,
+            y,
             bw,
             bh,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+    }
+    // 宿主重新激活时补一次顶层关闭热区的 Z 序，避免被其它窗口夹在宿主之上。
+    pub unsafe fn resync_close_overlay(&self, active: bool) {
+        self.sync_close_overlay(active);
     }
     pub unsafe fn focus_embedded(&self) -> bool {
         let Some(e) = &self.embedded else {
@@ -6844,6 +6949,25 @@ mod identity_tests {
             assert_eq!(process_is_elevated(me), Some(is_elevated()));
             // 无效 PID 无法打开进程令牌时不误报为普通权限。
             assert_eq!(process_is_elevated(0), None);
+        }
+    }
+
+    #[test]
+    fn close_overlay_rect_sticks_to_top_right_and_scales_with_dpi() {
+        // 关闭热区固定在 pane 客户区右上角 44×40 DIP，DPI 缩放后仍贴右边与顶边。
+        assert_eq!(
+            close_overlay_rect(110, 0, 1810, 1020, 96),
+            Some((1876, 0, 44, 40))
+        );
+        for dpi in [96, 120, 144, 192] {
+            let bw = ui::scale(WECHAT_CLOSE_BTN_W_DIP, dpi);
+            let bh = ui::scale(WECHAT_CLOSE_BTN_H_DIP, dpi);
+            let (x, y, w, h) = close_overlay_rect(-9, 20, 1000, 800, dpi).unwrap();
+            assert_eq!((w, h), (bw, bh));
+            assert_eq!((x + w, y), (-9 + 1000, 20));
+            // pane 小到放不下热区时隐藏，不遮挡主体内容。
+            assert_eq!(close_overlay_rect(-9, 20, bw, 800, dpi), None);
+            assert_eq!(close_overlay_rect(-9, 20, 1000, bh, dpi), None);
         }
     }
 }
