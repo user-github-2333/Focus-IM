@@ -253,6 +253,14 @@ pub struct StartupArgs {
     // 以管理员身份重启时传入旧进程 PID，新进程等待旧进程释放窗口后再接管。
     pub elevated_from: Option<u32>,
     pub reattach: Vec<ReattachTarget>,
+    // 程序位置移动后由新位置的进程带上：旧进程 PID 与旧程序路径。
+    pub moved_from: Option<MovedFrom>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MovedFrom {
+    pub pid: u32,
+    pub exe: PathBuf,
 }
 
 pub fn format_reattach_arg(targets: &[ReattachTarget]) -> String {
@@ -314,6 +322,15 @@ pub fn parse_startup_args<I: IntoIterator<Item = String>>(args: I) -> StartupArg
             "--reattach" => {
                 if let Some(val) = iter.next() {
                     out.reattach = parse_reattach_arg(&val);
+                }
+            }
+            "--moved-from" => {
+                let pid = iter.next().and_then(|v| v.parse::<u32>().ok());
+                let exe = iter.next().map(PathBuf::from);
+                if let (Some(pid), Some(exe)) = (pid, exe) {
+                    if pid != 0 {
+                        out.moved_from = Some(MovedFrom { pid, exe });
+                    }
                 }
             }
             _ => {}
@@ -1192,8 +1209,54 @@ pub fn launch_updated_exe(
         cmd.push_str(" --reattach ");
         cmd.push_str(&format_reattach_arg(reattach));
     }
+    spawn_exe(exe_path, &cmd)
+}
+
+// 程序位置移动后的新进程：带上旧进程号与旧路径，用于等待旧进程退出并清理旧文件；
+// 立即移动时附带更新前已接入窗口的三元组，重启后精准恢复。
+pub fn launch_moved_exe(
+    exe_path: &Path,
+    old_pid: u32,
+    old_exe: &Path,
+    startup: bool,
+    reattach: &[ReattachTarget],
+) -> Result<(), UpdateError> {
+    let exe_str = exe_path.to_string_lossy();
+    let mut cmd = format!(
+        "\"{exe_str}\" --moved-from {old_pid} \"{}\"",
+        old_exe.to_string_lossy()
+    );
+    if startup {
+        cmd.push_str(" --startup");
+    }
+    if !reattach.is_empty() {
+        cmd.push_str(" --reattach ");
+        cmd.push_str(&format_reattach_arg(reattach));
+    }
+    spawn_exe(exe_path, &cmd)
+}
+
+// 旧位置留下的程序与配置（已复制到新位置）在旧进程退出后删除；被占用时稍后重试。
+pub fn remove_moved_files(old_exe: &Path) {
+    for path in [old_exe.to_path_buf(), old_exe.with_extension("json")] {
+        if !path.exists() {
+            continue;
+        }
+        for attempt in 0..10 {
+            if fs::remove_file(&path).is_ok() {
+                break;
+            }
+            if attempt < 9 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+}
+
+fn spawn_exe(exe_path: &Path, cmd: &str) -> Result<(), UpdateError> {
+    let exe_str = exe_path.to_string_lossy();
     let wapp = wide(&exe_str);
-    let mut wcmd = wide(&cmd);
+    let mut wcmd = wide(cmd);
     let wdir = exe_path
         .parent()
         .map(|p| wide(&p.to_string_lossy()));
@@ -1217,7 +1280,7 @@ pub fn launch_updated_exe(
         );
         if ok == 0 {
             return Err(UpdateError::ReplaceFailed(format!(
-                "无法启动新版本进程 (错误码 {})",
+                "无法启动新程序 (错误码 {})",
                 GetLastError()
             )));
         }
@@ -1460,6 +1523,26 @@ mod tests {
         assert!(parsed.reattach[0].matches(1001, 42, 99999));
         assert!(!parsed.reattach[0].matches(1001, 42, 11111));
         assert!(!parsed.reattach[0].matches(1001, 43, 99999));
+
+        // 程序位置移动：新进程带上旧进程号与旧路径，可同时透传开机自启标记。
+        let moved = parse_startup_args(vec![
+            "FocusWindow.exe".into(),
+            "--moved-from".into(),
+            "55".into(),
+            "C:\\Apps\\FocusWindow.exe".into(),
+            "--startup".into(),
+        ]);
+        assert!(moved.startup);
+        assert_eq!(
+            moved.moved_from,
+            Some(MovedFrom {
+                pid: 55,
+                exe: PathBuf::from("C:\\Apps\\FocusWindow.exe"),
+            })
+        );
+        assert!(parse_startup_args(vec!["FocusWindow.exe".into(), "--moved-from".into(), "0".into(), "x".into()])
+            .moved_from
+            .is_none());
         assert!(!parsed.reattach[0].matches(1002, 42, 99999));
 
         let elevated = parse_startup_args(vec![

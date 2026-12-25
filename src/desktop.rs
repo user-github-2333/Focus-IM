@@ -1525,6 +1525,169 @@ pub unsafe fn rename(
     ui::show_edit_account(host, value, display_name, tone, mode, has_account_avatar, avatar_path, dark)
 }
 
+// =========================================================================
+// 程序位置：把程序与配置移动到用户选择的文件夹
+// =========================================================================
+
+// 传统的文件夹选择框（comdlg32 风格，调用方无需初始化 COM）。
+pub unsafe fn pick_folder(owner: HWND, title: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::{
+        BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
+        SHGetPathFromIDListW,
+    };
+    let title_w = wide(title);
+    let mut display = [0u16; 260];
+    let mut info = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: null_mut(),
+        pszDisplayName: display.as_mut_ptr(),
+        lpszTitle: title_w.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    let pidl = SHBrowseForFolderW(&mut info);
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 1024];
+    let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0;
+    windows_sys::Win32::System::Com::CoTaskMemFree(pidl.cast());
+    ok.then(|| {
+        let len = path.iter().position(|&x| x == 0).unwrap_or(path.len());
+        String::from_utf16_lossy(&path[..len])
+    })
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    norm(a)
+        .as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&norm(b).as_os_str().to_string_lossy())
+}
+
+fn current_exe() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+// 校验程序的新位置：必须是已存在的可写文件夹（否则以后无法自动更新），且不是当前位置。
+pub fn validate_move_target(dir: &Path) -> Result<PathBuf, String> {
+    let dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cur| cur.join(dir))
+            .map_err(|e| format!("无法解析所选路径：{e}"))?
+    };
+    if !dir.is_dir() {
+        return Err("所选位置不是已有的文件夹".to_owned());
+    }
+    if let Some(cur) = current_exe().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        if same_path(&cur, &dir) {
+            return Err("程序已经在这个位置了".to_owned());
+        }
+    }
+    updater::check_dir_writable(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+// 新位置在临时目录下时提示：系统清理临时文件可能把程序和配置一起删掉。
+pub fn move_target_is_temp(dir: &Path) -> bool {
+    let text = dir.to_string_lossy().to_ascii_lowercase();
+    std::env::var_os("TEMP")
+        .or_else(|| std::env::var_os("TMP"))
+        .is_some_and(|t| {
+            let root = t.to_string_lossy().to_ascii_lowercase();
+            let root = root.trim_end_matches('\\');
+            !root.is_empty() && text.starts_with(root)
+        })
+}
+
+// 把程序与配置复制到新位置（保留原文件名），返回新位置的程序路径。
+pub fn stage_move_to(dir: &Path, cur_exe: &Path) -> io::Result<PathBuf> {
+    let name = cur_exe
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无法确定程序文件名"))?;
+    let new_exe = dir.join(name);
+    let config = cur_exe.with_extension("json");
+    if config.is_file() {
+        fs::copy(&config, new_exe.with_extension("json"))?;
+    }
+    let expected = fs::metadata(cur_exe)?.len();
+    let copied = fs::copy(cur_exe, &new_exe)?;
+    if copied != expected {
+        return Err(io::Error::other("程序文件复制不完整"));
+    }
+    Ok(new_exe)
+}
+
+// 开机自启指向旧位置时改为新位置；其它情况不动启动项。
+pub unsafe fn retarget_autostart(old_exe: &Path, new_exe: &Path) -> bool {
+    let Some(command) = string_value(HKEY_CURRENT_USER, RUN, APP) else {
+        return false;
+    };
+    let points_to_old = startup_command_path(&command).is_some_and(|p| same_path(Path::new(p), old_exe));
+    if !points_to_old {
+        return false;
+    }
+    write_startup_command(&format!("\"{}\" --startup", new_exe.display())) == 0
+}
+
+pub enum DeferredMove {
+    NotNeeded,
+    Moved,
+    Failed(String),
+}
+
+// 启动时处理设置里“下次重启生效”的程序位置：把程序与配置复制过去，由新位置的程序接管。
+pub fn apply_pending_move(settings: &mut Settings, startup: bool) -> DeferredMove {
+    let Some(target) = settings.pending_move.clone() else {
+        return DeferredMove::NotNeeded;
+    };
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return DeferredMove::NotNeeded;
+    };
+    // 已到达目标位置：清掉标记即可。
+    let arrived = Path::new(&target)
+        .canonicalize()
+        .ok()
+        .zip(cur_exe.parent().and_then(|p| p.canonicalize().ok()))
+        .is_some_and(|(a, b)| {
+            a.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        });
+    if arrived {
+        settings.pending_move = None;
+        let _ = settings.save();
+        return DeferredMove::NotNeeded;
+    }
+    let outcome = match validate_move_target(Path::new(&target)) {
+        Ok(dir) => match stage_move_to(&dir, &cur_exe) {
+            Ok(new_exe) => unsafe {
+                retarget_autostart(&cur_exe, &new_exe);
+                match updater::launch_moved_exe(
+                    &new_exe,
+                    std::process::id(),
+                    &cur_exe,
+                    startup,
+                    &[],
+                ) {
+                    Ok(()) => return DeferredMove::Moved,
+                    Err(e) => DeferredMove::Failed(format!("无法从新位置启动程序：{e}")),
+                }
+            },
+            Err(e) => DeferredMove::Failed(format!("无法把程序复制到新位置：{e}")),
+        },
+        Err(msg) => DeferredMove::Failed(format!("已取消原定的移动：{msg}")),
+    };
+    settings.pending_move = None;
+    let _ = settings.save();
+    outcome
+}
+
 #[test]
 fn account_notes_persist_across_offline_and_restart() {
     let make = |kind: client::Kind, key: &str, account: Option<&str>, note: &str| client::Client {
@@ -2103,6 +2266,28 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
     Settings::default().save_to(&fresh).unwrap();
     assert!(!fresh.with_extension("json.bak").exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn move_target_is_validated_and_program_is_staged_with_config() {
+    let root = std::env::temp_dir().join(format!("focuswindow-move-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("FocusWindow.exe"), b"MZ-fake-program").unwrap();
+    fs::write(src.join("FocusWindow.json"), b"{}").unwrap();
+    let new_exe = stage_move_to(&dst, &src.join("FocusWindow.exe")).unwrap();
+    assert_eq!(new_exe, dst.join("FocusWindow.exe"));
+    assert_eq!(fs::read(&new_exe).unwrap(), b"MZ-fake-program");
+    assert!(dst.join("FocusWindow.json").is_file());
+
+    // 当前程序所在目录、不存在的文件夹都会被拒绝；临时目录会被识别出来用于提示。
+    let cur_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    assert!(validate_move_target(&cur_dir).unwrap_err().contains("已经在"));
+    assert!(validate_move_target(&root.join("missing")).is_err());
+    assert!(move_target_is_temp(&std::env::temp_dir()));
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

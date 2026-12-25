@@ -3773,7 +3773,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         frame(set_dlg, "stage4_settings_dark");
-        let exit_lp = (((px(583) as u16) as isize) << 16) | ((px(64) as u16) as isize);
+        let exit_lp = (((px(641) as u16) as isize) << 16) | ((px(64) as u16) as isize);
         PostMessageW(set_dlg, WM_LBUTTONUP, 0, exit_lp);
         let mut confirm_dlg = null_mut();
         wait_for("exit confirm dialog", || {
@@ -4811,7 +4811,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
             "unrelated wx2 must stay detached after --reattach"
         );
 
-        // 2) 打开 432x622 DIP 设置弹窗，切换「自动检查更新」开关并验证配置持久化。
+        // 2) 打开 432x680 DIP 设置弹窗，切换「自动检查更新」开关并验证配置持久化。
         PostMessageW(host, WM_COMMAND, 104, 0);
         let mut set_dlg = null_mut();
         wait_for("stage7 settings dialog", || {
@@ -4822,7 +4822,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         let px = |n: i32| (n * dpi + 48) / 96;
         let sr = rect(set_dlg);
         assert_eq!(sr.right - sr.left, px(432));
-        assert_eq!(sr.bottom - sr.top, px(622));
+        assert_eq!(sr.bottom - sr.top, px(680));
 
         let toggle_lp = (((px(371) as u16) as isize) << 16) | ((px(380) as u16) as isize);
         send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);

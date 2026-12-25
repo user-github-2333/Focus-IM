@@ -32,6 +32,9 @@ pub struct SettingsSnap {
     pub update: updater::UpdateView,
     pub status: Option<String>,
     pub needs_elevation: bool,
+    // 程序当前所在文件夹，以及设置里指定的“下次启动移动到”的文件夹。
+    pub program_dir: String,
+    pub pending_move: Option<String>,
 }
 
 pub enum SettingsAction {
@@ -51,6 +54,10 @@ pub enum SettingsAction {
     ElevateRestart,
     RequestExit,
     RequestExitCloseClients,
+    // 打开“程序位置”的选择流程（选文件夹 → 保存并重启 / 下次重启生效 / 取消）。
+    MoveProgram,
+    // 用户选择“保存并重启”：关闭设置弹窗后立即把程序移到指定文件夹并重启。
+    MoveNow(String),
 }
 
 pub enum ManageAction {
@@ -449,7 +456,11 @@ fn settings_hit(snap: &SettingsSnap, dx: f32, dy: f32) -> i32 {
             return 32;
         }
     }
-    if (564.0..=602.0).contains(&dy) {
+    // 「程序位置」行的“更改…”按钮，命中区与悬停底板 [308, 574, 100, 30] 一致。
+    if (308.0..=408.0).contains(&dx) && (574.0..=604.0).contains(&dy) {
+        return 34;
+    }
+    if (622.0..=660.0).contains(&dy) {
         if (18.0..=114.0).contains(&dx) {
             return 3;
         }
@@ -696,25 +707,46 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         );
     }
 
-    if st.hover == 3 {
-        st.canvas.fill([18.0, 564.0, 96.0, 38.0], 19.0, p.hover);
+    // 程序位置：当前位置（或下次启动要移动到的位置）与「更改…」入口。
+    st.canvas
+        .fill([24.0, 560.0, cw - 48.0, 1.0], 0.0, p.divider);
+    let moving = st.snap.pending_move.is_some();
+    let location = match &st.snap.pending_move {
+        Some(dir) => format!("下次启动时移动到：{dir}"),
+        None => st.snap.program_dir.clone(),
+    };
+    st.canvas.text("程序位置", [24.0, 566.0, 270.0, 22.0], F_MENU, p.ink);
+    st.canvas.text(
+        &location,
+        [24.0, 588.0, 270.0, 18.0],
+        F_SUB,
+        if moving { p.accent } else { p.minor },
+    );
+    if st.hover == 34 {
+        st.canvas.fill([308.0, 574.0, 100.0, 30.0], 15.0, p.hover);
     }
-    st.canvas.text("退出应用", [24.0, 564.0, 84.0, 38.0], F_MENU, p.danger);
+    st.canvas
+        .text("更改…", [308.0, 574.0, 100.0, 30.0], F_SUB_C, p.accent);
+
+    if st.hover == 3 {
+        st.canvas.fill([18.0, 622.0, 96.0, 38.0], 19.0, p.hover);
+    }
+    st.canvas.text("退出应用", [24.0, 622.0, 84.0, 38.0], F_MENU, p.danger);
     if st.hover == 4 {
-        st.canvas.fill([120.0, 564.0, 188.0, 38.0], 19.0, p.hover);
+        st.canvas.fill([120.0, 622.0, 188.0, 38.0], 19.0, p.hover);
     }
     st.canvas.text(
         "关闭客户端并退出",
-        [124.0, 564.0, 180.0, 38.0],
+        [124.0, 622.0, 180.0, 38.0],
         F_MENU,
         p.danger,
     );
     st.canvas.fill(
-        [324.0, 564.0, 84.0, 38.0],
+        [324.0, 622.0, 84.0, 38.0],
         19.0,
         if st.hover == 2 { p.indicator } else { p.accent },
     );
-    st.canvas.text("完成", [324.0, 564.0, 84.0, 38.0], F_BTN, p.on_accent);
+    st.canvas.text("完成", [324.0, 622.0, 84.0, 38.0], F_BTN, p.on_accent);
     st.canvas.finish(w);
 }
 
@@ -874,6 +906,12 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                     st.done = true;
                     PostMessageW(w, WM_NULL, 0, 0);
                 }
+                34 => {
+                    st.snap = (st.on_action)(w, SettingsAction::MoveProgram);
+                    apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+                    st.scrim.set_dark(st.snap.dark);
+                    InvalidateRect(w, null(), 0);
+                }
                 _ => {}
             }
             return 0;
@@ -911,7 +949,7 @@ pub unsafe fn show_settings(
     };
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
-    let (dw, dh) = (scale(432, dpi), scale(622, dpi));
+    let (dw, dh) = (scale(432, dpi), scale(680, dpi));
     let mut hr = RECT::default();
     GetWindowRect(host, &mut hr);
     let (x, y) = clamp_to_monitor(
@@ -2904,10 +2942,20 @@ mod tests {
             update: updater::UpdateView::Idle,
             status: None,
             needs_elevation: false,
+            program_dir: String::new(),
+            pending_move: None,
         };
-        // 原「退出应用」位置与「完成」位置保持不变，避免破坏既有用户习惯与测试坐标。
-        assert_eq!(settings_hit(&snap, 64.0, 583.0), 3);
-        assert_eq!(settings_hit(&snap, 360.0, 583.0), 2);
+        // 底部按钮整体下移 58 DIP，给「程序位置」一行让位；左右位置与顺序保持不变。
+        assert_eq!(settings_hit(&snap, 64.0, 641.0), 3);
+        assert_eq!(settings_hit(&snap, 360.0, 641.0), 2);
+        // 原 y=583 现在是「程序位置」行：中间不可点，右侧是「更改…」按钮。
+        assert_eq!(settings_hit(&snap, 200.0, 583.0), 0);
+        assert_eq!(settings_hit(&snap, 358.0, 589.0), 34);
+        assert_eq!(settings_hit(&snap, 308.0, 574.0), 34);
+        assert_eq!(settings_hit(&snap, 408.0, 604.0), 34);
+        assert_eq!(settings_hit(&snap, 307.0, 589.0), 0);
+        assert_eq!(settings_hit(&snap, 358.0, 573.0), 0);
+        assert_eq!(settings_hit(&snap, 358.0, 605.0), 0);
         assert_eq!(settings_hit(&snap, 32.0, 514.0), 30);
         assert_eq!(settings_hit(&snap, 180.0, 514.0), 31);
         assert_eq!(settings_hit(&snap, 310.0, 514.0), 32);
@@ -2917,9 +2965,9 @@ mod tests {
         need.needs_elevation = true;
         assert_eq!(settings_hit(&need, 200.0, 545.0), 33);
         // 独立的一键「关闭客户端并退出」入口不与其它按钮重叠。
-        assert_eq!(settings_hit(&snap, 200.0, 583.0), 4);
-        assert_eq!(settings_hit(&snap, 116.0, 583.0), 0);
-        assert_eq!(settings_hit(&snap, 312.0, 583.0), 0);
+        assert_eq!(settings_hit(&snap, 200.0, 641.0), 4);
+        assert_eq!(settings_hit(&snap, 116.0, 641.0), 0);
+        assert_eq!(settings_hit(&snap, 312.0, 641.0), 0);
         // 场景列表高度随条数变化，且默认 3 条场景在屏幕内。
         assert_eq!(scenario_list_height(3), 384);
         assert_eq!(scenario_list_height(0), 186);

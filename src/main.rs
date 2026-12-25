@@ -636,7 +636,79 @@ impl App {
             status,
             needs_elevation: !client::is_elevated()
                 && self.clients.iter().any(|c| c.needs_elevation),
+            program_dir: std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.display().to_string()))
+                .unwrap_or_default(),
+            pending_move: self.settings.pending_move.clone(),
         }
+    }
+
+    // 即将让新进程接管：保存现场并结束本进程（原地更新与程序位置移动共用）。
+    unsafe fn shutdown_for_relaunch(&mut self) {
+        let host = self.host;
+        KillTimer(host, UPDATE_DELAY_TIMER);
+        KillTimer(host, UPDATE_PERIOD_TIMER);
+        DeregisterShellHookWindow(host);
+        self.pulse.sync(host, false);
+        self.taskbar_badge.sync(host, 0);
+        self.tray_popup.hide();
+        if self.tray {
+            desktop::tray(host, NIM_DELETE, &[], self.pulse.icon(), false);
+        }
+        DestroyWindow(host);
+    }
+
+    // 设置里的「保存并重启」：把程序与配置移到所选文件夹，从新位置重启并恢复已接入的窗口。
+    unsafe fn move_program_now(&mut self, dir: &str) {
+        let dir = match desktop::validate_move_target(std::path::Path::new(dir)) {
+            Ok(dir) => dir,
+            Err(msg) => {
+                self.show_toast(msg);
+                return;
+            }
+        };
+        let Ok(cur_exe) = std::env::current_exe() else {
+            return;
+        };
+        let reattach: Vec<updater::ReattachTarget> = self
+            .clients
+            .iter()
+            .filter(|c| c.embedded.is_some() && c.valid())
+            .map(|c| updater::ReattachTarget {
+                hwnd: c.hwnd as usize,
+                pid: c.pid,
+                start_time: c.start_time,
+            })
+            .collect();
+        self.save_window_rect();
+        self.settings.remember(&self.clients);
+        self.settings.pending_move = None;
+        if let Err(e) = self.settings.save() {
+            self.show_toast(format!("配置保存失败，已取消移动：{e}"));
+            return;
+        }
+        // 先复制再恢复窗口：复制失败时一切保持原样。
+        let new_exe = match desktop::stage_move_to(&dir, &cur_exe) {
+            Ok(path) => path,
+            Err(e) => {
+                self.show_toast(format!("无法把程序复制到新位置：{e}"));
+                return;
+            }
+        };
+        desktop::retarget_autostart(&cur_exe, &new_exe);
+        if !self.release() {
+            self.show_toast("有已嵌入窗口未能恢复，已取消移动。");
+            return;
+        }
+        let old_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+        if let Err(e) =
+            updater::launch_moved_exe(&new_exe, old_pid, &cur_exe, false, &reattach)
+        {
+            self.show_toast(e.to_string());
+            return;
+        }
+        self.shutdown_for_relaunch();
     }
 
     unsafe fn sync_update_timers(&self, initial: bool) {
@@ -908,17 +980,7 @@ impl App {
             self.show_toast(e.to_string());
             return;
         }
-        let host = self.host;
-        KillTimer(host, UPDATE_DELAY_TIMER);
-        KillTimer(host, UPDATE_PERIOD_TIMER);
-        DeregisterShellHookWindow(host);
-        self.pulse.sync(host, false);
-        self.taskbar_badge.sync(host, 0);
-        self.tray_popup.hide();
-        if self.tray {
-            desktop::tray(host, NIM_DELETE, &[], self.pulse.icon(), false);
-        }
-        DestroyWindow(host);
+        self.shutdown_for_relaunch();
     }
 
     fn index_of(&self, id: u64) -> Option<usize> {
@@ -4764,6 +4826,8 @@ unsafe fn run_pending_modal(host: HWND) {
             desktop::menu(host, theme, dark, &unread_items, None);
         }
         PendingModal::SettingsDialog => {
+            // 用户在「程序位置」里选了“保存并重启”：设置弹窗关闭后立即执行。
+            let mut move_now: Option<String> = None;
             let next = dialogs::show_settings(
                 host,
                 settings_snap,
@@ -4877,6 +4941,82 @@ unsafe fn run_pending_modal(host: HWND) {
                             });
                             updater::open_release_page(dlg, &url);
                         }
+                        dialogs::SettingsAction::MoveProgram => {
+                            let cur_dark = APP.with(|c| {
+                                c.try_borrow()
+                                    .ok()
+                                    .and_then(|s| s.as_ref().map(|a| a.dark))
+                                    .unwrap_or(dark)
+                            });
+                            if let Some(picked) =
+                                desktop::pick_folder(dlg, "选择 Focus Window 的新位置")
+                            {
+                                match desktop::validate_move_target(std::path::Path::new(&picked)) {
+                                    Err(msg) => status_msg = Some(msg),
+                                    Ok(dir) => {
+                                        let shown = dir.display().to_string();
+                                        let caution = if desktop::move_target_is_temp(&dir) {
+                                            "\n注意：这是临时目录，可能被系统清理。"
+                                        } else {
+                                            ""
+                                        };
+                                        let rows = vec![
+                                            ui::PopoverRow::Header("移动程序位置"),
+                                            ui::PopoverRow::Note(format!(
+                                                "程序和配置将移动到：{shown}{caution}"
+                                            )),
+                                            ui::PopoverRow::Action {
+                                                id: 0,
+                                                label: "保存并重启",
+                                                icon: ui::PopoverIcon::None,
+                                                checked: false,
+                                                toggle: None,
+                                                danger: false,
+                                            },
+                                            ui::PopoverRow::Action {
+                                                id: 1,
+                                                label: "下次重启生效",
+                                                icon: ui::PopoverIcon::None,
+                                                checked: false,
+                                                toggle: None,
+                                                danger: false,
+                                            },
+                                            ui::PopoverRow::Action {
+                                                id: 2,
+                                                label: "取消",
+                                                icon: ui::PopoverIcon::None,
+                                                checked: false,
+                                                toggle: None,
+                                                danger: false,
+                                            },
+                                        ];
+                                        match ui::show_popover(dlg, cur_dark, "程序位置", rows, None) {
+                                            Some(0) => {
+                                                move_now = Some(shown);
+                                                PostMessageW(dlg, WM_CLOSE, 0, 0);
+                                            }
+                                            Some(1) => APP.with(|cell| {
+                                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                                    if let Some(app) = s.as_mut() {
+                                                        app.settings.pending_move = Some(shown);
+                                                        app.save();
+                                                    }
+                                                }
+                                            }),
+                                            _ => APP.with(|cell| {
+                                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                                    if let Some(app) = s.as_mut() {
+                                                        if app.settings.pending_move.take().is_some() {
+                                                            app.save();
+                                                        }
+                                                    }
+                                                }
+                                            }),
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                     APP.with(|cell| {
@@ -4896,6 +5036,8 @@ unsafe fn run_pending_modal(host: HWND) {
                             update: updater::UpdateView::Idle,
                             status: status_msg,
                             needs_elevation: false,
+                            program_dir: String::new(),
+                            pending_move: None,
                         }
                     })
                 },
@@ -4951,6 +5093,16 @@ unsafe fn run_pending_modal(host: HWND) {
                     }
                 }
                 _ => {}
+            }
+            if let Some(dir) = move_now.take() {
+                APP.with(|cell| {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        if let Some(app) = s.as_mut() {
+                            app.move_program_now(&dir);
+                        }
+                    }
+                });
+                return;
             }
         }
         PendingModal::ScenarioDialog => {
@@ -5845,7 +5997,14 @@ unsafe fn initial_bounds(settings: &Settings, dpi: i32) -> (i32, i32, i32, i32) 
 unsafe fn run() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let startup_args = updater::parse_startup_args(std::env::args());
-    if let Some(old_pid) = startup_args.updated_from {
+    if let Some(moved) = startup_args.moved_from.clone() {
+        // 程序位置移动：等旧进程退出后，把开机自启改指新位置，再清理旧位置留下的程序与配置。
+        if let Ok(exe) = std::env::current_exe() {
+            updater::wait_old_process_and_cleanup(moved.pid, &exe);
+            desktop::retarget_autostart(&moved.exe, &exe);
+            updater::remove_moved_files(&moved.exe);
+        }
+    } else if let Some(old_pid) = startup_args.updated_from {
         if let Ok(exe) = std::env::current_exe() {
             updater::wait_old_process_and_cleanup(old_pid, &exe);
         }
@@ -5865,13 +6024,19 @@ unsafe fn run() {
         alert(null_mut(), "Direct2D 初始化失败。");
         return;
     };
-    let settings = match Settings::load() {
+    let mut settings = match Settings::load() {
         desktop::LoadOutcome::Loaded(settings) => settings,
         desktop::LoadOutcome::Notice(settings, notice) => {
             alert(null_mut(), &notice);
             settings
         }
     };
+    // 设置里指定了“下次重启生效”的新位置：在接入任何窗口之前完成移动，由新位置的程序接管。
+    match desktop::apply_pending_move(&mut settings, startup_args.startup) {
+        desktop::DeferredMove::Moved => return,
+        desktop::DeferredMove::Failed(msg) => alert(null_mut(), &msg),
+        desktop::DeferredMove::NotNeeded => {}
+    }
     let module = GetModuleHandleW(null());
     let wc = WNDCLASSW {
         style: CS_DBLCLKS,
