@@ -4776,8 +4776,9 @@ fn qq_ime_focus_activation_and_unpark_order() {
 
         // 5) 切到微信使 QQ 离屏停靠，再切回 QQ：迁回时先显 pane 再发 WM_MOVE 且焦点归位。
         send(host, WM_APP + 4, wx_idx, 0);
-        wait_for("switched to wx and QQ parked", || {
+        wait_for("switched to wx and QQ parked and inactive", || {
             in_host(host, wx) && GetAncestor(q, GA_ROOT) != host
+                && send(q, MOCK_ACTIVE_STATE, 0, 0) == 1
         });
         send(q, MOCK_MOVE_INFO, 3, 0);
         send(host, WM_APP + 4, qq_idx, 0);
@@ -4790,6 +4791,19 @@ fn qq_ime_focus_activation_and_unpark_order() {
         assert_eq!(send(q, MOCK_IME_DIAG, 2, 0), 0);
         assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
 
+        // 模拟 QQ 主窗处理 Esc 后自行隐藏，保留原容器，托盘恢复仍归还焦点。
+        thread::sleep(Duration::from_millis(450));
+        let pane = GetParent(q);
+        PostMessageW(q, MOCK_HIDE, 0, 0);
+        wait_for("QQ self-hide keeps the pane", || {
+            IsWindowVisible(host) == 0 && GetParent(q) == pane && IsWindow(pane) != 0
+        });
+        thread::sleep(Duration::from_millis(GetDoubleClickTime() as u64 + 150));
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("tray restores the same QQ window", || {
+            in_host(host, q) && GetParent(q) == pane && IsWindowVisible(q) != 0 && focus(q) == q
+        });
+        assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
         send(q, MOCK_SUB_RENDER, 0, 0);
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);

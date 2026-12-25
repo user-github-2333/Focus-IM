@@ -16,7 +16,7 @@ use windows_sys::{
             Accessibility::*,
             Controls::WM_MOUSELEAVE,
             HiDpi::*,
-            Input::KeyboardAndMouse::*,
+            Input::{Ime::ImmAssociateContextEx, KeyboardAndMouse::*},
             Shell::{NIM_DELETE, NIM_MODIFY},
             WindowsAndMessaging::*,
         },
@@ -1408,7 +1408,8 @@ impl App {
     }
 
     unsafe fn save_window_rect(&mut self) {
-        if IsWindow(self.host) == 0 {
+        // 托盘启动时的隐藏窗口没有可靠的最大化状态。
+        if IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
             return;
         }
         let mut wp = WINDOWPLACEMENT {
@@ -1454,10 +1455,7 @@ impl App {
         };
         let focused = c.focus_embedded();
         if notify_activate && focused {
-            PostMessageW(c.hwnd, WM_NCACTIVATE, 1, 0);
-            if !c.kind.chromium() {
-                PostMessageW(c.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
-            }
+            c.notify_active();
         }
         focused
     }
@@ -1952,21 +1950,10 @@ impl App {
                 );
             }
             client::ControlAction::Close => {
-                let kind = self.clients.get(i).map(|c| c.kind);
-                if kind == Some(Kind::WeChat) {
-                    // 微信自带 × 由覆盖窗拦截；若仍检测到微信自身隐藏，统一把宿主收至 Focus 托盘，保持嵌入不脱离。
-                    if self.clients.get(i).is_some_and(|c| IsWindow(c.hwnd) != 0) {
-                        self.control_guard = Some(Instant::now());
-                        PostMessageW(self.host, WM_CLOSE, 0, 0);
-                        return true;
-                    }
-                } else if kind == Some(Kind::Feishu)
-                    && self.clients.get(i).is_some_and(|c| IsWindow(c.hwnd) != 0)
-                {
-                    // 飞书系（润工作 / 飞书 / Lark）正常点击 × 已由顶层关闭热区拦截；若客户端仍自行隐藏
-                    // （如原生标题栏按钮等路径），这里只把宿主收至 Focus 托盘，不抢在宿主隐藏前异步重显
-                    // 客户端（否则 Chromium 会在隐藏的根窗口下完成显示、恢复宿主后残留白屏）。
-                    // 恢复宿主时由 fit_child 在可见根窗口下重新显示客户端并触发重绘。
+                // 不拦截 Esc。仅当主窗本身隐藏时收起宿主，保留父子关系。
+                // 弹窗、预览、输入法取消等不会隐藏主窗的操作无需介入。
+                let c = &self.clients[i];
+                if c.kind.keep_on_hide() && IsWindow(c.hwnd) != 0 {
                     self.control_guard = Some(Instant::now());
                     PostMessageW(self.host, WM_CLOSE, 0, 0);
                     return true;
@@ -2975,6 +2962,15 @@ impl App {
             if cleared_hidden {
                 c.set_hidden_by_close(false);
                 self.pending_close_toast = None;
+            }
+            if c.kind == Kind::Qq && !c.parked() && self.active_id == Some(c.id)
+                && GetForegroundWindow() == self.host
+                && (GetFocus() == self.host || GetFocus().is_null())
+                && IsWindowVisible(c.hwnd) != 0
+            {
+                // SW_SHOW 可能晚于 activate() 完成，只给当前前台账号补焦点。
+                self.focus_current_client(true);
+                return;
             }
             if self_triggered || c.parked() {
                 return;
@@ -6173,6 +6169,8 @@ unsafe fn run() {
         alert(null_mut(), "窗口创建失败。");
         return;
     }
+    // 仅禁用无文本输入的宿主自身的 IME，保留弹窗、输入框和外部客户端各自的输入上下文。
+    ImmAssociateContextEx(host, null_mut(), 0);
     // 立即触发布局与非客户区框架重算，使无标题栏 WM_NCCALCSIZE 生效。
     SetWindowPos(
         host,

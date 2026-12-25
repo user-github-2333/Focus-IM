@@ -1149,6 +1149,10 @@ impl Kind {
         self.label()
     }
 
+    pub fn keep_on_hide(self) -> bool {
+        matches!(self, Self::WeChat | Self::Qq | Self::Feishu)
+    }
+
     // Electron/Chromium 客户端共享同一套嵌入、焦点与采样语义。
     pub fn chromium(self) -> bool {
         matches!(self, Self::Qq | Self::Feishu)
@@ -2145,6 +2149,8 @@ impl Client {
             self.needs_elevation = false;
             return Err(msg);
         }
+        // 容器不接受文字输入。此时尚未接入外部窗口，不向子窗口递归。
+        ImmAssociateContextEx(pane, null_mut(), 0);
         SetWindowLongPtrW(
             pane,
             GWLP_USERDATA,
@@ -2861,10 +2867,10 @@ impl Client {
         if self.kind == Kind::Qq && self.classic_mode_while_embedded() {
             return true;
         }
-        // 兜底：若微信 / 飞书系自身清除了 WS_VISIBLE（非覆盖窗路径），宿主可见且已迁回时
-        // 才异步恢复显示，避免在隐藏根窗口下重显 Chromium 客户端导致恢复宿主后白屏。
-        if matches!(self.kind, Kind::WeChat | Kind::Feishu)
+        // Esc 等路径可能清除 WS_VISIBLE，只在迁回可见宿主后恢复，避免 Chromium 白屏。
+        if self.kind.keep_on_hide()
             && !self.parked()
+            && IsWindowVisible(e.pane) != 0
             && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0
         {
             ShowWindowAsync(self.hwnd, SW_SHOW);
@@ -3292,13 +3298,44 @@ impl Client {
                 || (!after.is_null() && IsChild(self.hwnd, after) != 0)
         }
     }
+    unsafe fn notify_qq_activation(&self, active: bool) {
+        // WA_ACTIVE 不能排队到下一个账号已获焦时才执行。只在 QQ 主窗真实获焦时同步通知。
+        if active && (GetFocus() != self.hwnd || GetForegroundWindow() != GetAncestor(self.hwnd, GA_ROOT)) {
+            return;
+        }
+        SendMessageTimeoutW(
+            self.hwnd,
+            WM_ACTIVATE,
+            (if active { WA_ACTIVE } else { WA_INACTIVE }) as usize,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            50,
+            null_mut(),
+        );
+    }
+
+    pub unsafe fn notify_active(&self) {
+        PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
+        if self.kind == Kind::Qq {
+            self.sync_screen_pos();
+            self.notify_qq_activation(true);
+        } else if !self.kind.chromium() {
+            PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+        }
+    }
+
     pub unsafe fn deactivate(&self) {
-        if self.embedded.is_some() && self.valid() && IsHungAppWindow(self.hwnd) == 0 {
-            // Win32 不会给 WS_CHILD 窗口发送 WM_ACTIVATE：异步通知微信主窗口失活，
-            // 避免微信 Qt 误以为自身仍在活跃前台而吞掉新消息红点或停止闪烁原生托盘。
-            // QQ (Chromium) 带 WS_CHILD 后 IsTopLevelWindow 为 false，避免误发 WA_INACTIVE 干扰其激活态。
+        if let Some(e) = &self.embedded {
+            if !self.valid() || IsHungAppWindow(self.hwnd) != 0 {
+                return;
+            }
+            // 子窗口收不到系统的顶层失活通知，切号时主动更新通知状态。
             PostMessageW(self.hwnd, WM_NCACTIVATE, 0, 0);
-            if !self.kind.chromium() {
+            if self.kind == Kind::Qq {
+                // 即使换回相同位置，也要刷新输入法候选窗的屏幕坐标。
+                e.last_screen_pos.set(None);
+                self.notify_qq_activation(false);
+            } else if !self.kind.chromium() {
                 PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
             }
         }
@@ -3325,14 +3362,8 @@ impl Client {
             return;
         }
         let focused = self.focus_embedded();
-        if self.kind.chromium() {
-            // 切忌在 GetFocus() != Chromium 窗口时发 WM_ACTIVATE(WA_ACTIVE)，否则可能触发 Chromium TSFBridge::client_ 死锁。
-            if focused {
-                PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
-            }
-        } else {
-            PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
-            PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+        if focused || !self.kind.chromium() {
+            self.notify_active();
         }
     }
 }
