@@ -446,7 +446,8 @@ impl App {
         // 同时通过 --reattach 精确恢复重启前已嵌入的窗口。
         let elevated_restart = startup_args.elevated_from.is_some();
         let startup_auto_attach =
-            (hidden_startup || elevated_restart) && settings.auto_attach_enabled();
+            (hidden_startup || elevated_restart) && settings.auto_attach_enabled()
+                && startup_args.reattach.is_empty();
         Self {
             host,
             clients: vec![],
@@ -694,10 +695,9 @@ impl App {
         DestroyWindow(host);
     }
 
-    // 设置里的「保存并重启」：把程序与配置移到所选文件夹，从新位置重启并恢复已接入的窗口。
+    // 第一个三元组表示重启前正在看的账号，保持侧栏排序不变。
     unsafe fn reattach_targets(&self) -> Vec<updater::ReattachTarget> {
-        self
-            .clients
+        let mut targets: Vec<_> = self.clients
             .iter()
             .filter(|c| c.embedded.is_some() && c.valid())
             .map(|c| updater::ReattachTarget {
@@ -705,7 +705,15 @@ impl App {
                 pid: c.pid,
                 start_time: c.start_time,
             })
-            .collect()
+            .collect();
+        if let Some(active) = self.current() {
+            if let Some(index) = targets.iter().position(|t| {
+                t.matches(active.hwnd as usize, active.pid, active.start_time)
+            }) {
+                targets.swap(0, index);
+            }
+        }
+        targets
     }
 
     unsafe fn restore_after_failed_relaunch(&mut self, targets: &[updater::ReattachTarget]) {
@@ -999,6 +1007,7 @@ impl App {
             return;
         };
         let Ok(current_exe) = std::env::current_exe() else {
+            let _ = std::fs::remove_file(&staged_path);
             self.update_state = UpdateState::Error {
                 message: "无法获取当前程序路径".into(),
                 release_url: info.html_url,
@@ -1019,8 +1028,11 @@ impl App {
         } else {
             updater::replace_exe_files(&current_exe, &staged_path)
                 .and_then(|old_exe| {
-                    updater::launch_updated_exe(&current_exe, std::process::id(), &reattach)
-                        .inspect_err(|_| updater::rollback_exe_files(&current_exe, &staged_path, &old_exe))
+                    if let Err(e) = updater::launch_updated_exe(&current_exe, std::process::id(), &reattach) {
+                        updater::rollback_exe_files(&current_exe, &old_exe)?;
+                        return Err(e);
+                    }
+                    Ok(())
                 })
                 .map_err(|e| {
                     self.restore_after_failed_relaunch(&reattach);
@@ -2268,6 +2280,11 @@ impl App {
             }
             self.active_id = before
                 .and_then(|h| self.clients.iter().find(|c| c.hwnd == h).map(|c| c.id))
+                .or_else(|| reattach.iter().find_map(|t| {
+                    self.clients.iter()
+                        .find(|c| c.embedded.is_some() && t.matches(c.hwnd as usize, c.pid, c.start_time))
+                        .map(|c| c.id)
+                }))
                 .or_else(|| self.clients.first().map(|c| c.id));
             self.ensure_active();
             self.tray_flash.refresh_ids();
@@ -6170,6 +6187,7 @@ unsafe fn run() {
     }
     let maximized = settings.maximized;
     let is_updated = startup_args.updated_from.is_some();
+    let restore_only = is_updated || !startup_args.reattach.is_empty();
     let mut app = App::new(host, canvas, settings, startup_args);
     let hidden = app.startup && app.tray && !is_updated;
     app.scan();
@@ -6203,7 +6221,7 @@ unsafe fn run() {
     if !hidden {
         ShowWindow(host, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         SetFocus(host);
-        if !is_updated {
+        if !restore_only {
             APP.with(|cell| {
                 if let Ok(mut s) = cell.try_borrow_mut() {
                     if let Some(app) = s.as_mut() {

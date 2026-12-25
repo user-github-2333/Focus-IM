@@ -1186,11 +1186,14 @@ pub fn replace_exe_files(current_exe: &Path, new_exe: &Path) -> Result<PathBuf, 
     Ok(old_exe)
 }
 
-pub fn rollback_exe_files(current_exe: &Path, new_exe: &Path, old_exe: &Path) {
-    unsafe {
-        let _ = move_replace(current_exe, new_exe);
-        let _ = move_replace(old_exe, current_exe);
-    }
+// 新版本未能启动。直接用原程序替换失败版本，避免两次移动之间可执行文件缺失。
+pub fn rollback_exe_files(current_exe: &Path, old_exe: &Path) -> Result<(), UpdateError> {
+    unsafe { move_replace(old_exe, current_exe) }.map_err(|code| {
+        UpdateError::ReplaceFailed(format!(
+            "新版启动失败，自动恢复失败（错误码 {code}）。请检查原程序 {}",
+            old_exe.display()
+        ))
+    })
 }
 
 pub fn launch_updated_exe(
@@ -1577,6 +1580,13 @@ mod tests {
         assert_eq!(fs::read(&old_file).unwrap(), b"ORIGINAL-V1");
         assert!(!new_file.exists());
 
+        // 3) 新进程无法启动时原地恢复。即使回滚失败也不移走当前入口。
+        rollback_exe_files(&cur, &old_file).unwrap();
+        assert_eq!(fs::read(&cur).unwrap(), b"ORIGINAL-V1");
+        assert!(rollback_exe_files(&cur, &old_file).is_err());
+        assert_eq!(fs::read(&cur).unwrap(), b"ORIGINAL-V1");
+        fs::write(&new_file, b"UPDATED-V2").unwrap();
+        replace_exe_files(&cur, &new_file).unwrap();
         cleanup_old_exe_with_retry(&cur, 3, Duration::from_millis(10));
         assert!(!old_file.exists());
 

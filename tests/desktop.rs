@@ -4891,6 +4891,33 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(new_app.0.hProcess, 4000), WAIT_OBJECT_0);
         assert!(GetParent(wx1).is_null());
+
+        // 重启只恢复原来已接入的窗口，首个三元组指定原活动账号，不能触发未读直达。
+        let mut start2 = FILETIME::default();
+        assert_ne!(GetProcessTimes(
+            wx2_proc.0.hProcess,
+            &mut start2,
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+        ), 0);
+        let stamp = ((start2.dwHighDateTime as u64) << 32) | start2.dwLowDateTime as u64;
+        let wx3_proc = spawn(mock, "--exact mock_window", label);
+        let wx3 = find(&wx3_proc, w!("Qt51514QWindowIcon"));
+        send(wx2, MOCK_SESSIONS, 1, 0);
+        send(wx2, WM_SETTEXT, 0, w!("微信 (2)") as _);
+        let args = format!("--reattach {}:{}:{stamp},{}:{wx1_pid}:{wx1_start}",
+            wx2 as usize, wx2_proc.0.dwProcessId, wx1 as usize);
+        let resumed = spawn(exe, &args, label);
+        let host = find(&resumed, w!("FocusWindow.Host"));
+        wait_for("restore active second account", || {
+            list_count(host) == 3 && in_host(host, wx2) && !GetParent(wx1).is_null()
+        });
+        thread::sleep(Duration::from_millis(650));
+        assert!(GetParent(wx3).is_null());
+        assert_eq!(send(wx2, MOCK_LAST_SESSION, 0, 0), 0);
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(resumed.0.hProcess, 4000), WAIT_OBJECT_0);
         drop(wx1_proc);
         drop(wx2_proc);
         let _ = fs::remove_file(config);

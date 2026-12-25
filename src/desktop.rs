@@ -460,9 +460,13 @@ impl Settings {
             Ok(path) => {
                 // 程序已改名为 focus.exe 而旧配置还在：沿用旧配置，之后的保存写入 focus.json。
                 if !path.exists() {
-                    let legacy = path.with_file_name(LEGACY_EXE_NAME).with_extension("json");
-                    if legacy.is_file() {
-                        return Self::load_from(&legacy);
+                    for legacy in [
+                        path.with_file_name(LEGACY_EXE_NAME).with_extension("json"),
+                        path.with_file_name(format!("{LEGACY_EXE_NAME}.json")),
+                    ] {
+                        if legacy.is_file() {
+                            return Self::load_from(&legacy);
+                        }
                     }
                 }
                 Self::load_from(&path)
@@ -1709,7 +1713,12 @@ pub fn stage_move_as(dir: &Path, cur_exe: &Path, new_name: Option<&std::ffi::OsS
 }
 
 fn check_move_files(exe: &Path) -> io::Result<()> {
-    for file in [exe.to_owned(), exe.with_extension("json"), exe.with_extension("json.bak")] {
+    for file in [
+        exe.to_owned(),
+        updater::old_exe_path(exe),
+        exe.with_extension("json"),
+        exe.with_extension("json.bak"),
+    ] {
         if file.try_exists()? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -2541,7 +2550,7 @@ fn move_refuses_collisions_and_preserves_changed_files() {
     assert!(stage_move_to(&dst, &old).is_err());
     assert!(fs::read_dir(&dst).unwrap().next().is_none());
     fs::write(&old, b"program").unwrap();
-    for name in ["focus.exe", "focus.json", "focus.json.bak"] {
+    for name in ["focus.exe", "focus.exe.old", "focus.json", "focus.json.bak"] {
         let path = dst.join(name);
         fs::write(&path, b"existing").unwrap();
         let err = stage_move_to(&dst, &old).unwrap_err();
