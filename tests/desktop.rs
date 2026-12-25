@@ -4909,9 +4909,15 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
             wx2 as usize, wx2_proc.0.dwProcessId, wx1 as usize);
         let resumed = spawn(exe, &args, label);
         let host = find(&resumed, w!("FocusWindow.Host"));
-        wait_for("restore active second account", || {
-            list_count(host) == 3 && in_host(host, wx2) && !GetParent(wx1).is_null()
+        wait_for("discover three accounts on relaunch", || list_count(host) == 3);
+        wait_for("reattach both original accounts", || {
+            !GetParent(wx1).is_null() && !GetParent(wx2).is_null()
         });
+        wait_for("restore second account selection", || {
+            let index = active_idx(host);
+            index >= 0 && send(host, QUERY_STATE, 7, index) == wx2 as usize
+        });
+        wait_for("show selected account above the other pane", || in_host(host, wx2));
         thread::sleep(Duration::from_millis(650));
         assert!(GetParent(wx3).is_null());
         assert_eq!(send(wx2, MOCK_LAST_SESSION, 0, 0), 0);

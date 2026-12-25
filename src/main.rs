@@ -4423,7 +4423,6 @@ impl App {
                 return Some(self.pulse.state_bits() | ((self.total_unread() as isize) << 8));
             }
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
-                client::cancel_focus_unread();
                 self.hover_card.hide();
                 // 失活时收起顶层关闭热区，避免它残留为其它应用上方的可点击区域；
                 // 重新激活时由下方分支按当前活动账号补回。
@@ -4523,7 +4522,6 @@ impl App {
                 KillTimer(w, FIT_TIMER);
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
-                client::cancel_focus_unread();
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
                 for c in &self.clients {
@@ -4563,7 +4561,6 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
-                client::cancel_focus_unread();
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
                 for c in &self.clients {
@@ -5739,6 +5736,13 @@ unsafe fn handle_nchittest(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
 }
 
 unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    // ShowWindow 同步重入时 APP 可能正被借用，先取消仍在等待的会话操作。
+    if (m == WM_ACTIVATE && wp as u16 == WA_INACTIVE as u16)
+        || (m == WM_SIZE && wp as u32 == SIZE_MINIMIZED)
+        || (m == WM_SHOWWINDOW && wp == 0)
+    {
+        client::cancel_focus_unread();
+    }
     match m {
         WM_DESTROY => {
             PostQuitMessage(0);
@@ -6217,6 +6221,15 @@ unsafe fn run() {
     SetTimer(host, BADGE_TIMER, 450, None);
     if !hidden {
         ShowWindow(host, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        // 扫描时宿主还没有显示，普通微信子窗可能沿用了发现顺序。
+        // 显示后按恢复的活动账号重排一次，避免侧栏已选中但前台仍是另一个账号。
+        if restore_only {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.layout();
+                }
+            });
+        }
         SetFocus(host);
         if !restore_only {
             APP.with(|cell| {
