@@ -1263,6 +1263,9 @@ impl App {
 
     unsafe fn update_tray(&mut self) {
         let unread = self.unread_items();
+        let dpi = GetDpiForWindow(self.host).clamp(96, 480);
+        let avatar_size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
+        self.pulse.sync_avatars(&unread, avatar_size);
         if self.tray
             && !desktop::tray(
                 self.host,
@@ -1281,7 +1284,9 @@ impl App {
     }
 
     unsafe fn update_badges(&mut self) {
-        self.pulse.sync(self.host, self.pending().is_some());
+        // 有未读或待处理更新时闪烁托盘；有未读时图标轮流显示对应账号头像。
+        self.pulse
+            .sync(self.host, self.pending().is_some() || self.unread() > 0);
         self.sync_render();
         let unread = self.unread();
         let title = if unread > 0 {

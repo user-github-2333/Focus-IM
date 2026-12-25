@@ -86,11 +86,23 @@ unsafe fn blank_icon(base: HICON) -> HICON {
 }
 
 // 托盘图标专职整体闪烁，不再让任务栏按钮闪烁或切换主窗口图标。
+struct PulseAvatar {
+    id: u64,
+    ptr: usize,
+    size: i32,
+    icon: HICON,
+}
+
 pub struct Pulse {
     base: HICON,
     blank: HICON,
     running: bool,
     lit: bool,
+    avatars: Vec<PulseAvatar>,
+    retired: Vec<HICON>,
+    // cycle 指向下一次亮起要展示的头像，shown 是本次亮起正在展示的头像。
+    cycle: usize,
+    shown: usize,
 }
 impl Pulse {
     pub unsafe fn new() -> Self {
@@ -100,10 +112,22 @@ impl Pulse {
             blank: blank_icon(base),
             running: false,
             lit: false,
+            avatars: Vec::new(),
+            retired: Vec::new(),
+            cycle: 0,
+            shown: 0,
         }
     }
     pub fn icon(&self) -> HICON {
-        if self.lit && !self.blank.is_null() {
+        if self.running && !self.avatars.is_empty() {
+            if self.lit {
+                self.avatars[self.shown.min(self.avatars.len() - 1)].icon
+            } else if !self.blank.is_null() {
+                self.blank
+            } else {
+                self.base
+            }
+        } else if self.lit && !self.blank.is_null() {
             self.blank
         } else {
             self.base
@@ -114,6 +138,10 @@ impl Pulse {
     }
     pub fn tick(&mut self) {
         self.lit = self.running && !self.lit;
+        if self.lit && !self.avatars.is_empty() {
+            self.shown = self.cycle.min(self.avatars.len() - 1);
+            self.cycle = (self.shown + 1) % self.avatars.len();
+        }
     }
     pub unsafe fn sync(&mut self, w: HWND, pending: bool) {
         if pending == self.running {
@@ -125,14 +153,65 @@ impl Pulse {
         } else {
             KillTimer(w, PULSE);
         }
+        self.cycle = 0;
+        self.shown = 0;
         self.tick();
+    }
+    // 有未读的账号头像按未读排序轮流作为托盘图标；头像变化时只重建受影响的图标。
+    pub unsafe fn sync_avatars(&mut self, items: &[ui::ItemView], size: i32) {
+        let desired: Vec<(u64, usize, &std::sync::Arc<client::Avatar>)> = items
+            .iter()
+            .filter_map(|item| {
+                item.account_avatar
+                    .as_ref()
+                    .map(|avatar| (item.id, std::sync::Arc::as_ptr(avatar) as usize, avatar))
+            })
+            .collect();
+        let same = self.avatars.len() == desired.len()
+            && self
+                .avatars
+                .iter()
+                .zip(desired.iter())
+                .all(|(icon, &(id, ptr, _))| {
+                    icon.id == id && icon.ptr == ptr && icon.size == size
+                });
+        if same {
+            return;
+        }
+        // 托盘可能短暂引用旧 HICON，延迟销毁并限制保留数量，避免切换瞬间图标空白或长期积累。
+        for old in self.avatars.drain(..) {
+            if self.retired.len() >= 32 {
+                let stale = self.retired.remove(0);
+                DestroyIcon(stale);
+            }
+            self.retired.push(old.icon);
+        }
+        self.cycle = 0;
+        self.shown = 0;
+        for (id, ptr, avatar) in desired {
+            let icon = create_avatar_icon(avatar, size);
+            if !icon.is_null() {
+                self.avatars.push(PulseAvatar {
+                    id,
+                    ptr,
+                    size,
+                    icon,
+                });
+            }
+        }
     }
 }
 impl Drop for Pulse {
     fn drop(&mut self) {
-        if !self.blank.is_null() {
-            unsafe {
+        unsafe {
+            if !self.blank.is_null() {
                 DestroyIcon(self.blank);
+            }
+            for avatar in self.avatars.drain(..) {
+                DestroyIcon(avatar.icon);
+            }
+            for icon in self.retired.drain(..) {
+                DestroyIcon(icon);
             }
         }
     }
@@ -315,6 +394,82 @@ unsafe fn create_badge_icon(label: &str, size: i32) -> HICON {
     }
     DeleteDC(dc);
     result
+}
+
+unsafe fn create_icon_from_bgra(pixels: &[u8], dim: i32) -> HICON {
+    let dim = dim.max(16);
+    let expected = (dim * dim * 4) as usize;
+    if pixels.len() < expected {
+        return null_mut();
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        return null_mut();
+    }
+    let dib = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: dim,
+            biHeight: -dim,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr = null_mut();
+    let color = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    let mask_stride = (dim as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; mask_stride * dim as usize];
+    let mask = CreateBitmap(dim, dim, 1, 1, mask_bits.as_ptr().cast());
+    let mut result = null_mut();
+    if !color.is_null() && !mask.is_null() {
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), ptr.cast::<u8>(), expected);
+        }
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        result = CreateIconIndirect(&info);
+    }
+    if !color.is_null() {
+        DeleteObject(color);
+    }
+    if !mask.is_null() {
+        DeleteObject(mask);
+    }
+    DeleteDC(dc);
+    result
+}
+
+// 有未读的账号托盘图标：账号头像 + 红色未读圆环，避免与普通在线头像混淆。
+unsafe fn create_avatar_icon(avatar: &client::Avatar, size: i32) -> HICON {
+    let dim_i = size.max(16);
+    let dim = dim_i as usize;
+    let mut pixels = avatar.circle(dim);
+    if pixels.len() < dim * dim * 4 {
+        return null_mut();
+    }
+    let center = dim as f32 / 2.0;
+    let outer = center - 0.5;
+    let ring = (dim as f32 * 0.12).max(1.5);
+    for y in 0..dim {
+        for x in 0..dim {
+            let dist = (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center);
+            if dist <= outer && dist >= outer - ring {
+                let p = (y * dim + x) * 4;
+                pixels[p] = 0x23;
+                pixels[p + 1] = 0x11;
+                pixels[p + 2] = 0xE8;
+                pixels[p + 3] = 0xFF;
+            }
+        }
+    }
+    create_icon_from_bgra(&pixels, dim_i)
 }
 
 pub struct TaskbarBadge {

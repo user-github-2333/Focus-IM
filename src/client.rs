@@ -180,6 +180,7 @@ const WECHAT_CLOSE_BTN_H_DIP: i32 = 40;
 const OVERLAY_CLASS: *const u16 = w!("FocusWindow.CloseOverlay");
 const OVERLAY_HOST_PROP: *const u16 = w!("FocusWindow.CloseOverlayHost");
 const OVERLAY_LAYERED_PROP: *const u16 = w!("FocusWindow.CloseOverlayLayered");
+const OVERLAY_HOVER_PROP: *const u16 = w!("FocusWindow.CloseOverlayHover");
 const EDGE_OVERLAY_CLASS: *const u16 = w!("FocusWindow.EdgeOverlay");
 const EDGE_BORDER_DIP: i32 = 6;
 const EDGE_CORNER_DIP: i32 = 12;
@@ -287,17 +288,101 @@ unsafe fn paint_close_overlay_fallback(w: HWND, dc: HDC) {
     DeleteObject(pen as _);
 }
 
+// 悬停时把近透明覆盖层切成不透明红色关闭按钮，避免原生 × 的悬停反馈被覆盖层吞掉。
+unsafe fn paint_close_overlay_hover(w: HWND, dc: HDC) {
+    let mut r = RECT::default();
+    GetClientRect(w, &mut r);
+    if r.right <= 0 || r.bottom <= 0 {
+        return;
+    }
+    let bg = CreateSolidBrush(ui::colorref(0xE81123));
+    FillRect(dc, &r, bg);
+    DeleteObject(bg as _);
+    let pen = CreatePen(PS_SOLID, 2, ui::colorref(0xFFFFFF));
+    let old = SelectObject(dc, pen as _);
+    let cx = (r.left + r.right) / 2;
+    let cy = (r.top + r.bottom) / 2;
+    let d = (r.bottom.min(r.right) / 7).clamp(4, 7);
+    MoveToEx(dc, cx - d, cy - d, null_mut());
+    LineTo(dc, cx + d, cy + d);
+    MoveToEx(dc, cx + d, cy - d, null_mut());
+    LineTo(dc, cx - d, cy + d);
+    SelectObject(dc, old);
+    DeleteObject(pen as _);
+}
+
+unsafe fn set_close_overlay_hover(w: HWND, hover: bool) {
+    let active = !GetPropW(w, OVERLAY_HOVER_PROP).is_null();
+    if active == hover {
+        return;
+    }
+    if hover {
+        SetPropW(w, OVERLAY_HOVER_PROP, 1 as HANDLE);
+    } else {
+        RemovePropW(w, OVERLAY_HOVER_PROP);
+    }
+    // 有 DWM 时平时保持 alpha=1 透出原生 ×，悬停时切到 alpha=255 显示红色关闭按钮；
+    // 无 DWM 的隔离桌面回退普通子窗，只重绘自绘按钮。
+    if !GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
+        let alpha = if hover { 255 } else { 1 };
+        SetLayeredWindowAttributes(w, 0, alpha, LWA_ALPHA);
+    }
+    InvalidateRect(w, null(), 0);
+}
+
+unsafe fn size_close_overlay_region(w: HWND, width: i32, height: i32) {
+    if width <= 1 || height <= 1 {
+        return;
+    }
+    let radius = (height / 5).max(4);
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
+    if region.is_null() {
+        return;
+    }
+    if SetWindowRgn(w, region, 0) == 0 {
+        DeleteObject(region);
+    }
+}
+
 unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            // 有 DWM 时用近透明 layered 子窗透出客户端原生 ×；无 DWM 的隔离桌面回退自绘匹配 ×。
-            if GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
+            let hover = !GetPropW(w, OVERLAY_HOVER_PROP).is_null();
+            if hover {
+                paint_close_overlay_hover(w, dc);
+            } else if GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
+                // 无 DWM 的隔离桌面回退自绘匹配 ×。
                 paint_close_overlay_fallback(w, dc);
             }
             EndPaint(w, &ps);
+            0
+        }
+        WM_SIZE => {
+            let width = (lp & 0xffff) as i32;
+            let height = ((lp >> 16) & 0xffff) as i32;
+            size_close_overlay_region(w, width, height);
+            0
+        }
+        WM_MOUSEMOVE => {
+            set_close_overlay_hover(w, true);
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: w,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut track);
+            0
+        }
+        WM_MOUSELEAVE => {
+            set_close_overlay_hover(w, false);
+            0
+        }
+        WM_SHOWWINDOW if wp == 0 => {
+            set_close_overlay_hover(w, false);
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
