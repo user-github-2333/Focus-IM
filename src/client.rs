@@ -1957,6 +1957,9 @@ impl Client {
             self.note.clone()
         }
     }
+    pub fn unread_group_only(&self) -> bool {
+        self.kind == Kind::Feishu && self.label == "润工作"
+    }
     pub unsafe fn title_count(&self) -> Option<u32> {
         window_count(self.kind, self.hwnd)
     }
@@ -1993,7 +1996,7 @@ impl Client {
         self.tray_flash = false;
     }
     pub fn set_count(&mut self, count: u32) -> bool {
-        if self.count == count {
+        if self.unread_group_only() || self.count == count {
             return false;
         }
         if count > self.count {
@@ -2026,7 +2029,7 @@ impl Client {
         (true, notify)
     }
     pub fn set_tray_flash(&mut self, active: bool) -> bool {
-        if self.tray_flash == active {
+        if self.unread_group_only() || self.tray_flash == active {
             return false;
         }
         if active {

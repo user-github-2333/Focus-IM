@@ -1,7 +1,7 @@
 // 飞书系（润工作 / 飞书 / Lark）未读数读取：系统 MSAA（IAccessible）接口。
 //
 // 润工作带 --force-renderer-accessibility 启动后，可在窗口隐藏时读取消息分组。
-// 只访问「消息」「未读」两行的文字，不读取会话内容或「标记」「@我」等分组的计数。
+// 只读取「未读」行。第一行只用于几何校验，绝不访问其文字、会话或第三行「标记」。
 use super::badge::Badge;
 use super::*;
 use std::mem::ManuallyDrop;
@@ -16,9 +16,10 @@ use windows::Win32::UI::Accessibility::{
     ROLE_SYSTEM_STATICTEXT,
 };
 
-// 润工作分组栏的图标横坐标约 204 DIP，前两行中心距顶部分别为 94、130 DIP。
+// 先定位 messenger 文档，再从文档左边界定位分组。主导航栏和分组栏可以独立收起。
 // 第三行 166 DIP 是「标记」。这里只定位前两行，不能把其它带数字的分组当成未读。
-const ICON_X: i32 = 204;
+const DOCUMENT_PROBE_X: i32 = 204;
+const GROUP_INSET: i32 = 24;
 const ROW_Y: [i32; 2] = [94, 130];
 // 定期从当前窗口重新定位，防止旧的 Chromium 节点虽可访问，内容却已不再更新。
 const REVALIDATE_AFTER: u8 = 12;
@@ -33,6 +34,8 @@ struct Target {
     root: IAccessible,
     bounds: (i32, i32, i32, i32),
     dpi: i32,
+    document: IAccessible,
+    origin: (i32, i32),
     rows: [IAccessible; 2],
 }
 
@@ -48,7 +51,7 @@ impl<T> Samples<T> {
         Self { cached: None, age: 0, empty_pending: false, empty_confirmed: false }
     }
 
-    // None 是未知，不投递。只有两次独立定位都确认两行都没有角标，才清零。
+    // None 是未知，不投递。只有两次独立定位都确认「未读」行没有角标，才清零。
     fn sample(
         &mut self,
         reuse: impl FnOnce(&T) -> Option<Badge>,
@@ -186,50 +189,37 @@ fn row_slot(top: i32, height: i32, dpi: i32) -> Option<usize> {
     ROW_Y.iter().position(|&y| (top + height / 2 - scale(y, dpi)).abs() <= scale(5, dpi))
 }
 
-fn icon_point((l, t, _, _): (i32, i32, i32, i32), dpi: i32, slot: usize) -> (i32, i32) {
-    (l + scale(ICON_X, dpi), t + scale(ROW_Y[slot], dpi))
+// 文档顶部到第一行和第二行图标中心分别为 66、102 DIP。
+fn icon_point((x, y): (i32, i32), dpi: i32, slot: usize) -> (i32, i32) {
+    (x + scale(GROUP_INSET, dpi), y + scale(ROW_Y[slot] - 28, dpi))
 }
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Group { Messages, Unread }
 
 #[derive(Default)]
 struct Row {
     graphic: bool,
-    label: Option<Group>,
+    unread_label: bool,
     badge: Option<Badge>,
 }
 
 impl Row {
     fn text(&mut self, name: &str) -> Option<()> {
-        let label = match name.trim() {
-            "消息" | "Messages" => Group::Messages,
-            "未读" | "Unread" => Group::Unread,
-            other => {
-                let badge = parse_badge_name(other)?;
-                if self.badge.replace(badge).is_some() {
-                    return None;
-                }
-                return Some(());
+        if matches!(name.trim(), "未读" | "Unread") {
+            if self.unread_label {
+                return None;
             }
-        };
-        if self.label.replace(label).is_some() {
-            return None;
+            self.unread_label = true;
+        } else {
+            let badge = parse_badge_name(name)?;
+            if self.badge.replace(badge).is_some() {
+                return None;
+            }
         }
         Some(())
     }
 
-    // 展开时必须有白名单中的名称。折叠时没有名称，只接受标准位置的两个图标。
-    fn finish(self, slot: usize, compact: bool) -> Option<(Group, Badge)> {
-        if !self.graphic {
-            return None;
-        }
-        let group = match self.label {
-            Some(group) => group,
-            None if compact => *[Group::Messages, Group::Unread].get(slot)?,
-            None => return None,
-        };
-        Some((group, self.badge.unwrap_or(Badge::None)))
+    fn finish(self, compact: bool) -> Option<Badge> {
+        (self.graphic && (self.unread_label || compact))
+            .then_some(self.badge.unwrap_or(Badge::None))
     }
 
     unsafe fn collect(&mut self, parent: &Node, point: (i32, i32), depth: u8) -> Option<()> {
@@ -251,23 +241,13 @@ impl Row {
     }
 }
 
-fn group_badge(rows: [(Group, Badge); 2]) -> Option<Badge> {
-    use Group::*;
-    let (messages, unread) = match rows {
-        [(Messages, m), (Unread, u)] | [(Unread, u), (Messages, m)] => (m, u),
-        _ => return None,
-    };
-    // 两行可能指向相同的会话，优先使用「未读」数字，绝不叠加。
-    match (messages, unread) {
-        (_, Badge::Count(n)) | (Badge::Count(n), _) => Some(Badge::Count(n)),
-        (Badge::Dot, _) | (_, Badge::Dot) => Some(Badge::Dot),
-        _ => Some(Badge::None),
-    }
-}
-
 impl Target {
     unsafe fn read(&self, dpi: i32) -> Option<Badge> {
         if self.dpi != dpi || location(&self.root)? != self.bounds {
+            return None;
+        }
+        let (x, y, _, _) = location(&self.document)?;
+        if (x, y) != self.origin {
             return None;
         }
         let first = Node::from_acc(self.rows[0].clone())?;
@@ -279,16 +259,17 @@ impl Target {
         if !compact && !(scale(100, dpi)..=scale(240, dpi)).contains(&first.w) {
             return None;
         }
-        let read_row = |node: &Node, slot: usize| {
-            let point = icon_point(self.bounds, dpi, slot);
-            if !node.contains(point) || row_slot(node.t - self.bounds.1, node.h, dpi) != Some(slot) {
+        for (slot, node) in [&first, &second].into_iter().enumerate() {
+            if !node.contains(icon_point(self.origin, dpi, slot))
+                || row_slot(node.t - y + scale(28, dpi), node.h, dpi) != Some(slot)
+            {
                 return None;
             }
-            let mut row = Row::default();
-            row.collect(node, point, 5)?;
-            row.finish(slot, compact)
-        };
-        group_badge([read_row(&first, 0)?, read_row(&second, 1)?])
+        }
+        // 第一行从不解析数字。即使它显示消息数，第二行确认空白也按零处理。
+        let mut row = Row::default();
+        row.collect(&second, icon_point(self.origin, dpi, 1), 5)?;
+        row.finish(compact)
     }
 
     // 重新读取根坐标，沿消息文档中包含第一行图标的路径下降，找到两行的共同父节点。
@@ -296,32 +277,35 @@ impl Target {
     unsafe fn locate(hwnd: HWND, dpi: i32) -> Option<(Self, Badge)> {
         let root = root_of(hwnd)?;
         let bounds = location(&root)?;
-        let point = icon_point(bounds, dpi, 0);
+        let mut point = (bounds.0 + scale(DOCUMENT_PROBE_X, dpi), bounds.1 + scale(ROW_Y[0], dpi));
         let mut cur = Node::from_acc(root.clone())?;
-        let mut in_document = false;
+        let mut document: Option<IAccessible> = None;
+        let mut origin = (0, 0);
         for _ in 0..40 {
             let kids: Vec<_> = children(&cur.acc, 100)?.into_iter()
                 .filter_map(|acc| Node::from_acc(acc))
                 .collect();
-            if in_document && cur.w <= scale(240, dpi) && cur.h >= scale(72, dpi) {
+            if document.is_some() && cur.w <= scale(240, dpi) && cur.h >= scale(72, dpi) {
                 let find = |slot: usize| kids.iter().find(|n| {
-                    n.contains(icon_point(bounds, dpi, slot))
-                        && row_slot(n.t - bounds.1, n.h, dpi) == Some(slot)
+                    n.contains(icon_point(origin, dpi, slot))
+                        && row_slot(n.t - origin.1 + scale(28, dpi), n.h, dpi) == Some(slot)
                 });
                 if let (Some(m), Some(u)) = (find(0), find(1)) {
                     let rows = [m.acc.clone(), u.acc.clone()];
-                    let target = Self { root, bounds, dpi, rows };
+                    let target = Self { root, bounds, dpi, rows, document: document?, origin };
                     let badge = target.read(dpi)?;
                     return Some((target, badge));
                 }
             }
             cur = kids.into_iter().filter(|n| n.contains(point))
                 .min_by_key(|n| i64::from(n.w) * i64::from(n.h))?;
-            if !in_document && role(&cur.acc)? == ROLE_SYSTEM_DOCUMENT {
-                in_document = cur.acc.get_accName(&child_id(0)).ok()?.to_string() == "messenger";
-                if !in_document {
+            if document.is_none() && role(&cur.acc)? == ROLE_SYSTEM_DOCUMENT {
+                if cur.acc.get_accName(&child_id(0)).ok()?.to_string() != "messenger" {
                     return None;
                 }
+                origin = (cur.l, cur.t);
+                point = icon_point(origin, dpi, 0);
+                document = Some(cur.acc.clone());
             }
         }
         None
@@ -330,7 +314,10 @@ impl Target {
 
 fn list_offset(root_x: i32, row_x: i32, row_width: i32, dpi: i32) -> Option<i32> {
     let left = row_x.checked_sub(root_x)?.checked_add(row_width)?;
-    (scale(216, dpi)..=scale(440, dpi)).contains(&left).then_some(left)
+    let rail = row_x.checked_sub(root_x)?;
+    ((scale(48, dpi)..=scale(216, dpi)).contains(&rail)
+        && (scale(40, dpi)..=scale(240, dpi)).contains(&row_width)
+        && left <= scale(456, dpi)).then_some(left)
 }
 
 // 只在用户请求直达时重新定位。分组栏展开/收起会改变右边界，不能沿用旧位置。
@@ -380,6 +367,7 @@ mod tests {
     #[test]
     fn list_offset_tracks_group_width_dpi_and_negative_monitor_origins() {
         assert_eq!(list_offset(0, 225, 200, 120), Some(425));
+        assert_eq!(list_offset(-1405, -1320, 60, 120), Some(145));
         assert_eq!(list_offset(-1405, -1180, 60, 120), Some(285));
         assert_eq!(list_offset(100, 280, 160, 96), Some(340));
         assert_eq!(list_offset(0, 18, 24, 96), None);
@@ -388,8 +376,9 @@ mod tests {
 
     #[test]
     fn first_two_rows_are_relative_to_the_window_and_exclude_marked() {
-        assert_eq!(icon_point((395, 56, 1340, 964), 120, 0), (650, 174));
-        assert_eq!(icon_point((-1874, 0, 1810, 1020), 120, 1), (-1619, 163));
+        assert_eq!(icon_point((620, 91), 120, 0), (650, 174));
+        assert_eq!(icon_point((-1649, 35), 120, 1), (-1619, 163));
+        assert_eq!(icon_point((-1320, 35), 120, 1), (-1290, 163));
         for dpi in [96, 120, 144, 192] {
             for (top, expected) in [(76, Some(0)), (112, Some(1)), (148, None), (184, None)] {
                 assert_eq!(row_slot(scale(top, dpi), scale(36, dpi), dpi), expected);
@@ -397,47 +386,43 @@ mod tests {
         }
     }
 
-    fn row(slot: usize, compact: bool, texts: &[&str]) -> Option<(Group, Badge)> {
+    fn unread_row(compact: bool, texts: &[&str]) -> Option<Badge> {
         let mut r = Row { graphic: true, ..Row::default() };
-        for text in texts {
+        for &text in texts {
             r.text(text)?;
         }
-        r.finish(slot, compact)
+        r.finish(compact)
     }
 
     #[test]
-    fn marked_thirteen_is_not_unread_in_expanded_or_compact_layout() {
-        use Badge::{Count, None as Empty};
-        for compact in [false, true] {
-            let mut rows = Vec::new();
-            for (top, label, count) in [(95, "消息", ""), (140, "未读", ""), (185, "标记", "13")] {
-                if let Some(slot) = row_slot(top, 45, 120) {
-                    let mut texts = if compact { vec![] } else { vec![label] };
-                    if !count.is_empty() { texts.push(count); }
-                    rows.push(row(slot, compact, &texts).unwrap());
+    fn only_unread_counts_even_when_messages_and_marked_have_numbers() {
+        for compact in [true, false] {
+            for dpi in [96, 120, 144, 168, 192] {
+                for count in ["", "3", "13", "99+"] {
+                    let mut sample = None;
+                    for (top, name, value) in [(76, "消息", "8"), (112, "未读", count), (148, "标记", "13")] {
+                        if row_slot(scale(top, dpi), scale(36, dpi), dpi) != Some(1) {
+                            continue;
+                        }
+                        let mut texts = vec![];
+                        if !compact { texts.push(name); }
+                        if !value.is_empty() { texts.push(value); }
+                        sample = unread_row(compact, &texts);
+                    }
+                    assert_eq!(sample, Some(parse_badge_name(count).unwrap_or(Badge::None)));
                 }
             }
-            assert_eq!(group_badge(rows.try_into().unwrap()), Some(Empty));
-            assert_eq!(row(0, compact, &["标记", "13"]), None);
-            assert_eq!(row(1, compact, &["@我", "5"]), None);
-            assert_eq!(row(2, compact, &["13"]), None);
         }
-        assert_eq!(row(1, false, &["13"]), None);
-        assert_eq!(row(1, true, &["13"]), Some((Group::Unread, Count(13))));
     }
 
     #[test]
-    fn unread_count_wins_and_is_never_added_to_messages() {
-        let read = |left: &[&str], right: &[&str], compact| {
-            group_badge([row(0, compact, left)?, row(1, compact, right)?])
-        };
-        assert_eq!(read(&["消息"], &["未读", "3"], false), Some(Badge::Count(3)));
-        assert_eq!(read(&["消息", "5"], &["未读", "3"], false), Some(Badge::Count(3)));
-        assert_eq!(read(&["消息", "2"], &["未读"], false), Some(Badge::Count(2)));
-        assert_eq!(read(&["消息"], &["标记", "13"], false), None);
-        assert_eq!(read(&["未读", "1"], &["未读", "3"], false), None);
-        assert_eq!(read(&[], &["99+"], true), Some(Badge::Count(99)));
-        assert_eq!(read(&["1"], &[], true), Some(Badge::Count(1)));
+    fn wrong_or_ambiguous_row_is_unknown() {
+        assert_eq!(unread_row(false, &["消息", "2"]), None);
+        assert_eq!(unread_row(false, &["13"]), None);
+        assert_eq!(unread_row(false, &["未读"]), Some(Badge::None));
+        assert_eq!(unread_row(true, &["标记", "13"]), None);
+        assert_eq!(unread_row(true, &["2", "3"]), None);
+        assert_eq!(unread_row(false, &["Unread", "3"]), Some(Badge::Count(3)));
     }
 
     #[test]

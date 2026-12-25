@@ -2748,10 +2748,8 @@ impl App {
             let is_chromium = c.kind.chromium();
             let is_parked = c.parked();
             if c.kind == Kind::Feishu {
-                // 飞书系绝不调用 PrintWindow。MSAA 可用时后台也能读到未读数，不再截图；
-                // 尚未确认可用时保持原策略：仅在当前账号、宿主可见且未停靠时用屏幕 BitBlt 采样，
-                // 停靠/托盘/被遮挡期间保留上一次结果。
-                if msaa_taken[i] {
+                // 润工作只信「未读」行。仅其他品牌在 MSAA 不可用时允许前台像素补采。
+                if c.unread_group_only() || msaa_taken[i] {
                     continue;
                 }
                 if !(active_idx == Some(i) && host_live && !is_parked) {
@@ -2830,7 +2828,7 @@ impl App {
             return;
         }
         // 把连续焦点、点击和恢复事件合并成一次快速补读，避免阻塞同队列的账号切换。
-        if c.kind == Kind::Feishu && self.msaa_active(c) {
+        if c.kind == Kind::Feishu && (c.unread_group_only() || self.msaa_active(c)) {
             SetTimer(self.host, FAST_BADGE_TIMER, 90, None);
             return;
         }
@@ -2857,7 +2855,7 @@ impl App {
         };
         // 飞书系未读已由 MSAA 提供时，像素补采不再参与，避免两路结果交替造成闪烁。
         if self.clients[i].kind == Kind::Feishu
-            && self.msaa_active(&self.clients[i])
+            && (self.clients[i].unread_group_only() || self.msaa_active(&self.clients[i]))
         {
             if self.clients[i].valid() && !self.clients[i].parked() && !self.clients[i].hidden_by_close() {
                 self.poll_msaa(i, 0, true);
@@ -2930,7 +2928,7 @@ impl App {
             c.hide_qq_tab(&mut self.taskbar_badge, true);
         }
         if event == self.shell {
-            if !c.flash {
+            if !c.unread_group_only() && !c.flash {
                 c.flash = true;
                 c.notify();
                 self.update_badges();
@@ -4467,6 +4465,9 @@ impl App {
                             && c.embedded.as_ref().is_some_and(|e| e.pane as usize == res.pane)
                             && c.valid()
                     }) {
+                        if c.unread_group_only() && !res.accessibility {
+                            continue;
+                        }
                         if c.kind == Kind::Feishu {
                             if let Some(poll) = self.msaa.get_mut(&(res.hwnd, res.generation)) {
                                 if !poll.accept(res.accessibility) {
@@ -6803,4 +6804,20 @@ fn avatar_recheck_budget_and_convergence() {
     assert!(prepare_avatar_probe(&mut manual, t3));
     record_avatar_probe_sent(&mut manual, Some(t3 + Duration::from_secs(2)));
     assert_eq!(manual.avatar_rechecks_left, 0);
+}
+
+
+#[test]
+fn rwork_rejects_title_and_tray_counts() {
+    let mut c = test_client(1);
+    c.kind = Kind::Feishu;
+    c.label = "润工作";
+    assert!(!c.set_count(13));
+    assert!(!c.set_tray_flash(true));
+    assert!(!c.flash && !c.tray_flash && c.count == 0);
+    c.set_badge(badge::Badge::Count(3));
+    assert!(!c.set_count(14));
+    assert_eq!(c.badge_count, 3);
+    c.label = "Lark";
+    assert!(c.set_count(4));
 }
