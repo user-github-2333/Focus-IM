@@ -1,0 +1,63 @@
+name: Tests (fork, on demand)
+
+# 按需在云端运行单元测试与隔离桌面集成测试，不占用本地磁盘。
+# 可指定任意提交做对照（回归定位）；不影响发布工作流（sync-upstream.yml）。
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "要测试的提交（分支 / 标签 / SHA），留空测试 main 最新"
+        required: false
+        default: ""
+        type: string
+      integration:
+        description: "运行隔离桌面集成测试（tests/desktop.rs，约 5~10 分钟）"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-tests-${{ inputs.commit || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    name: Tests @ ${{ inputs.commit || 'main' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      MOW_TEST_FRAMES: ${{ github.workspace }}\test-frames
+    steps:
+      - name: Checkout requested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || 'main' }}
+          fetch-depth: 0
+
+      - name: Show versions
+        shell: bash
+        run: |
+          git log -1 --format='%H %s'
+          rustc --version
+          cargo --version
+
+      - name: Unit tests
+        shell: bash
+        run: cargo test --release --locked --bin FocusWindow
+
+      - name: Integration tests (isolated desktop, serial)
+        if: ${{ inputs.integration }}
+        shell: bash
+        run: cargo test --release --locked --test desktop -- --test-threads=1
+
+      - name: Upload window frames (failure only)
+        if: ${{ failure() && inputs.integration }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-frames-${{ inputs.commit || 'main' }}
+          path: test-frames
+          if-no-files-found: ignore
+          retention-days: 7
