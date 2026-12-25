@@ -93,7 +93,7 @@ unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) 
 }
 
 unsafe extern "system" fn mock_wx_cell_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    // 模拟真实微信 4.x Qt ChatSessionCell：不暴露按钮 Invoke，只靠父窗口接收客户区坐标点击，并在头像右上角绘制红点或红数字角标。
+    // 保留自绘数字角标和红点。隔离桌面不能操作系统鼠标，使用原生按钮的 UIA Invoke 发送真实控件通知。
     if matches!(m, WM_PAINT | WM_PRINTCLIENT | WM_PRINT) {
         let mut ps = PAINTSTRUCT::default();
         let dc = if m == WM_PAINT {
@@ -152,6 +152,10 @@ unsafe extern "system" fn mock_wx_cell_proc(w: HWND, m: u32, wp: usize, lp: isiz
             EndPaint(w, &ps);
         }
         return 0;
+    }
+    let mut wc = WNDCLASSW::default();
+    if GetClassInfoW(null_mut(), w!("BUTTON"), &mut wc) != 0 {
+        return CallWindowProcW(wc.lpfnWndProc, w, m, wp, lp);
     }
     DefWindowProcW(w, m, wp, lp)
 }
@@ -477,7 +481,11 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             2 => GetPropW(w, w!("MOW_SIZE_DIFF_CNT")) as isize,
             3 => {
                 RemovePropW(w, w!("MOW_SIZE_CNT"));
-                RemovePropW(w, w!("MOW_SIZE_LP"));
+                // 重置观察窗口时保留当前尺寸基准，才能计入第一次真实宽度变化。
+                let mut cr = RECT::default();
+                GetClientRect(w, &mut cr);
+                let size = (cr.right & 0xffff) | (cr.bottom << 16);
+                SetPropW(w, w!("MOW_SIZE_LP"), size as usize as HANDLE);
                 RemovePropW(w, w!("MOW_SIZE_DIFF_CNT"));
                 RemovePropW(w, w!("MOW_SIZE_PREV_DIFF_LP"));
                 0
@@ -781,6 +789,10 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
             0
         }
+        WM_COMMAND if lp != 0 && lp as HWND == GetPropW(w, w!("MOW_TAB")) as HWND => {
+            PostMessageW(w, MOCK_SESSIONS, 1, 0);
+            0
+        }
         MOCK_SESSIONS => {
             let old = GetPropW(w, w!("MOW_LIST")) as HWND;
             if !old.is_null() {
@@ -807,12 +819,11 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 };
                 RegisterClassW(&wc);
                 let cell_cls = w!("mmui::ChatSessionCell");
-                let cwc = WNDCLASSW {
-                    lpfnWndProc: Some(mock_wx_cell_proc),
-                    hInstance: inst,
-                    lpszClassName: cell_cls,
-                    ..Default::default()
-                };
+                let mut cwc = WNDCLASSW::default();
+                assert_ne!(GetClassInfoW(null_mut(), w!("BUTTON"), &mut cwc), 0);
+                cwc.hInstance = inst;
+                cwc.lpszClassName = cell_cls;
+                cwc.lpfnWndProc = Some(mock_wx_cell_proc);
                 RegisterClassW(&cwc);
                 let list = CreateWindowExW(
                     0,
@@ -829,7 +840,7 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                     null(),
                 );
                 // 第 0 行：免打扰群（跳过）；第 1 行：服务号 8x8 纯小红点（跳过）；
-                // 第 2 行：普通单聊无 UIA "条未读" 文本但有头像右上角红数字角标（必须经像素兜底 + WM_LBUTTONDOWN/UP 命中 102！）；
+                // 第 2 行：普通单聊无 UIA "条未读" 文本但有头像右上角红数字角标（必须经像素兜底选中并调用 102！）；
                 // 第 3 行：普通已读。
                 for (idx, (id, text, badge_mode)) in [
                     (101usize, "工作群\n[4条] 收到\n11:22\n消息免打扰", 1isize),
@@ -937,13 +948,7 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 // wp=4: 模拟微信「通讯录」页（无会话列表，带「微信」Tab）
                 SetPropW(w, w!("MOW_WX_PAGE"), wp as HANDLE);
                 let tab_cls = w!("mmui::XTabBarItem");
-                let twc = WNDCLASSW {
-                    lpfnWndProc: Some(DefWindowProcW),
-                    hInstance: inst,
-                    lpszClassName: tab_cls,
-                    ..Default::default()
-                };
-                RegisterClassW(&twc);
+                register_button_superclass(inst, tab_cls);
                 let tab_label = if wp == 3 { utf("微信 1") } else { utf("微信") };
                 let tab = CreateWindowExW(
                     0,
@@ -1977,7 +1982,7 @@ unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
     blinking();
     tray();
     assert_eq!(current(), 0);
-    stopped();
+    blinking();
     send(second, WM_SETTEXT, 0, w!("微信 (4)") as _);
     wait_for("total unread 6", || total_unread() == 6);
     blinking();
@@ -2320,7 +2325,7 @@ fn mixed_desktop() {
         assert_eq!(pulse() >> 8, 1, "QQ dot leaked to another window");
         tray();
         wait_for("QQ tray target", || {
-            in_host(host, second) && pulse() & 1 == 0
+            in_host(host, second) && pulse() & 1 != 0 && pulse() >> 8 == 1
         });
         send(second, WM_APP, 0, 0);
         wait_for("read QQ dot clears", || pulse() == 0);
@@ -2382,7 +2387,7 @@ fn mixed_desktop() {
         ));
         tray();
         assert!(in_host(host, wechat));
-        assert_eq!(pulse() & 1, 0);
+        assert_eq!(pulse() & 1, 1);
         send(wechat, WM_SETTEXT, 0, w!("微信") as _);
         wait_for("only QQ count", || pulse() >> 8 == 5);
         select(2);
@@ -2468,6 +2473,7 @@ fn mixed_desktop() {
 #[test]
 fn isolated_desktop() {
     test_desktop("wechat", |exe, mock, label| {
+        write_auto_attach_disabled(exe);
         unsafe {
             let app = spawn(exe, "", label);
             let host = find(&app, w!("FocusWindow.Host"));
@@ -2595,7 +2601,7 @@ fn isolated_desktop() {
             ));
             send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
             wait_for("open remaining software account", || {
-                in_host(host, second) && pulse() & 1 == 0
+                in_host(host, second) && pulse() & 1 != 0 && pulse() >> 8 == 2
             });
             send(first, WM_APP, 0, 0);
             send(second, WM_APP, 0, 0);
@@ -5784,7 +5790,7 @@ fn tray_double_click_debounce_and_detach_refresh() {
         wait_for("post-window tray click opens wx_b 102", || {
             in_host(host, wx_b)
                 && send(wx_b, MOCK_LAST_SESSION, 0, 0) == 102
-                && (pulse() & 1) == 0
+                && (pulse() & 1) != 0 && pulse() >> 8 == 5
         });
 
         // 2) detach() 释放可见非最小化窗口后，必须收到真实坐标 WM_MOVE 与正确宽高 WM_SIZE(SIZE_RESTORED)，且尺寸不抖动。
@@ -6870,7 +6876,16 @@ unsafe fn spawn_mock_tray(desk: HDESK) -> (HWND, thread::JoinHandle<()>) {
 }
 
 unsafe fn find_overlay(pane: HWND) -> HWND {
-    FindWindowExW(pane, null_mut(), w!("FocusWindow.CloseOverlay"), null())
+    let prop = w!("FocusWindow.CloseOverlayPane");
+    let overlay = GetPropW(pane, prop) as HWND;
+    if !overlay.is_null()
+        && GetPropW(overlay, prop) as HWND == pane
+        && GetWindow(overlay, GW_OWNER) == GetAncestor(pane, GA_ROOT)
+        && class_of(overlay) == "FocusWindow.CloseOverlay"
+    {
+        return overlay;
+    }
+    null_mut()
 }
 
 #[test]
@@ -6906,7 +6921,7 @@ fn wechat_close_overlay_hides_host_to_tray_keeps_embedded() {
         let orig_pane = GetParent(wx1);
         assert!(!orig_pane.is_null());
 
-        // 覆盖窗贴在 pane 客户区右上角 44×40 DIP（微信 4.2.x 实测 × 几何），Z 序在微信之上。
+        // 覆盖窗贴在 pane 客户区右上角 44×32 DIP（微信 4.2.x 实测 × 几何），Z 序在微信之上。
         let mut overlay = null_mut();
         wait_for("wx1 close overlay shown", || {
             overlay = find_overlay(orig_pane);
@@ -6914,7 +6929,7 @@ fn wechat_close_overlay_hides_host_to_tray_keeps_embedded() {
         });
         let dpi = GetDpiForWindow(orig_pane).max(96) as i32;
         let bw = (44 * dpi + 48) / 96;
-        let bh = (40 * dpi + 48) / 96;
+        let bh = (32 * dpi + 48) / 96;
         let pane_rect = rect(orig_pane);
         let ov = rect(overlay);
         assert_eq!(ov.right, pane_rect.right, "overlay right edge must hug pane right");
@@ -6922,9 +6937,9 @@ fn wechat_close_overlay_hides_host_to_tray_keeps_embedded() {
         assert_eq!(ov.right - ov.left, bw, "overlay width must match WeChat close button");
         assert_eq!(ov.bottom - ov.top, bh, "overlay height must match WeChat close button");
         assert_eq!(
-            GetWindow(orig_pane, GW_CHILD),
+            WindowFromPoint(POINT { x: ov.left + bw / 2, y: ov.top + bh / 2 }),
             overlay,
-            "overlay must stay topmost above WeChat"
+            "close button must hit the owned popup"
         );
 
         // 非覆盖区域仍命中微信窗口，覆盖窗不拦截其他输入。
@@ -7331,8 +7346,8 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
             !edge.is_null() && IsWindowVisible(edge) != 0 && !close_ov.is_null()
         });
         // 关闭覆盖窗仍保持 pane 顶层（在微信之上），边缘覆盖层位于其下。
-        assert_eq!(GetWindow(pane, GW_CHILD), close_ov);
-        assert_eq!(GetWindow(close_ov, GW_HWNDNEXT), edge);
+        assert_eq!(GetWindow(close_ov, GW_OWNER), host);
+        assert_eq!(GetWindow(pane, GW_CHILD), edge);
         // manifest supportedOS 使 layered 子窗可用；覆盖层必须真正透明，不遮挡客户端像素。
         assert_ne!(
             GetWindowLongW(edge, GWL_EXSTYLE) as u32 & WS_EX_LAYERED,
@@ -7373,8 +7388,8 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
             let (_, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
             cls == "FocusWindow.EdgeOverlay"
                 && ht == HTRIGHT as usize
-                && GetWindow(pane, GW_CHILD) == close_ov
-                && GetWindow(close_ov, GW_HWNDNEXT) == edge
+                && GetWindow(close_ov, GW_OWNER) == host
+                && GetWindow(pane, GW_CHILD) == edge
         });
 
         // 1) 实际命中路径：WindowFromPoint 命中的窗口必须能返回正确缩放码（不能只测宿主 WM_NCHITTEST）。
@@ -8103,8 +8118,8 @@ fn embedded_resize_sidebar_has_no_black_flash() {
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
         let work = mi.rcWork;
-        let base_w = (work.right - work.left - 220).clamp(780, 1000);
-        let base_h = (work.bottom - work.top - 160).clamp(560, 680);
+        let base_w = (work.right - work.left - 220).clamp(px(912), px(1000));
+        let base_h = (work.bottom - work.top - 160).clamp(px(560), px(680));
         let base_x = work.left + ((work.right - work.left - base_w) / 2).max(0);
         let base_y = work.top + ((work.bottom - work.top - base_h) / 2).max(0);
         SetWindowPos(
@@ -8329,7 +8344,8 @@ fn dual_wechat_switch_has_no_empty_gap_or_dirty_right() {
                 }
                 cur = GetWindow(cur, GW_HWNDNEXT);
             }
-            assert_eq!(order, vec![close_ov, edge_ov, wx], "{step_label}: overlay z-order mismatch");
+            assert_eq!(GetWindow(close_ov, GW_OWNER), host);
+            assert_eq!(order, vec![edge_ov, wx], "{step_label}: overlay z-order mismatch");
         };
 
         let mut total_samples = 0usize;
@@ -8829,7 +8845,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
         let ar = rect(add_dlg);
-        assert_eq!(ar.right - ar.left, px(400));
+        assert_eq!(ar.right - ar.left, px(480));
         assert_eq!(ar.bottom - ar.top, px(560));
         // 点击「刷新发现」即时反馈（经典模式检出态）
         send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(520)));
