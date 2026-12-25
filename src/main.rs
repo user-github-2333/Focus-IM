@@ -170,12 +170,18 @@ fn should_skip_badge_sample(
         })
 }
 
-// 空闲降频：后台账号、宿主收进托盘、用户长时间没有键鼠输入时，降低未读采样与窗口扫描频率，
-// 避免 FocusWindow 常驻后台时持续占用 CPU；当前正在看的账号保持原采样节奏。
+// 空闲降频：后台账号、宿主不在前台、用户长时间没有键鼠输入时，降低未读采样与窗口扫描频率，
+// 避免 Focus-IM 常驻后台时持续占用 CPU。
+// 宿主可见且位于前台时不降频：用户可能只是没碰鼠标而在看消息，响应速度必须保持。
 const USER_IDLE_SLOW_MS: u64 = 300_000;
 
-fn badge_sample_interval(host_live: bool, active_visible: bool, idle_ms: u64) -> Duration {
-    let idle = if idle_ms >= USER_IDLE_SLOW_MS {
+fn badge_sample_interval(
+    host_live: bool,
+    host_foreground: bool,
+    active_visible: bool,
+    idle_ms: u64,
+) -> Duration {
+    let idle = if !host_foreground && idle_ms >= USER_IDLE_SLOW_MS {
         1500
     } else {
         0
@@ -190,8 +196,8 @@ fn badge_sample_interval(host_live: bool, active_visible: bool, idle_ms: u64) ->
     Duration::from_millis(base + idle)
 }
 
-fn scan_interval_ms(host_live: bool, idle_ms: u64) -> u32 {
-    if !host_live || idle_ms >= USER_IDLE_SLOW_MS {
+fn scan_interval_ms(host_live: bool, host_foreground: bool, idle_ms: u64) -> u32 {
+    if !host_live || (!host_foreground && idle_ms >= USER_IDLE_SLOW_MS) {
         4000
     } else {
         1800
@@ -203,8 +209,9 @@ unsafe fn user_idle_ms() -> u64 {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
-    if GetLastInputInfo(&mut info) != 0 {
-        GetTickCount64().saturating_sub(info.dwTime as u64)
+    // dwTime 为 0 表示本次会话还没有过任何输入（如无人值守的测试机），不做空闲判断。
+    if GetLastInputInfo(&mut info) != 0 && info.dwTime != 0 {
+        (GetTickCount64() as u32).wrapping_sub(info.dwTime) as u64
     } else {
         0
     }
@@ -495,7 +502,13 @@ impl App {
     }
 
     // 请求一次飞书系未读数（MSAA）。返回 true 表示该账号已由 MSAA 接管未读检测，不再做像素采样。
-    unsafe fn poll_msaa(&mut self, i: usize, idle_ms: u64, force: bool) -> bool {
+    unsafe fn poll_msaa(
+        &mut self,
+        i: usize,
+        idle_ms: u64,
+        host_foreground: bool,
+        force: bool,
+    ) -> bool {
         let (hwnd, pid, generation, pane) = {
             let Some(c) = self.clients.get(i) else {
                 return false;
@@ -518,12 +531,13 @@ impl App {
                 available: false,
                 last: None,
             });
-        // 当前正在看的账号保持较快刷新；后台与长时间无输入时降频。
+        // 当前正在看的账号保持较快刷新；宿主不在前台且长时间无输入时降频。
+        let idle_slow = !host_foreground && idle_ms >= USER_IDLE_SLOW_MS;
         let interval = if !state.available {
             1500
-        } else if active && host_live {
+        } else if active && host_live && host_foreground {
             600
-        } else if idle_ms >= USER_IDLE_SLOW_MS {
+        } else if idle_slow {
             3000
         } else {
             1500
@@ -2631,6 +2645,7 @@ impl App {
         let mut detached_closed = Vec::new();
         let active_idx = self.active_index();
         let idle_ms = user_idle_ms();
+        let host_foreground = GetForegroundWindow() == self.host;
         // 飞书系未读数优先经 MSAA 读取（后台、托盘里同样有效）：先统一发起请求。
         let mut msaa_taken = vec![false; self.clients.len()];
         for i in 0..self.clients.len() {
@@ -2638,7 +2653,7 @@ impl App {
                 && self.clients[i].embedded.is_some()
                 && self.clients[i].valid()
             {
-                msaa_taken[i] = self.poll_msaa(i, idle_ms, false);
+                msaa_taken[i] = self.poll_msaa(i, idle_ms, host_foreground, false);
             }
         }
         for (i, c) in self.clients.iter_mut().enumerate() {
@@ -2694,6 +2709,7 @@ impl App {
             let Some(e) = &mut c.embedded else { continue };
             let min_interval = badge_sample_interval(
                 host_live,
+                host_foreground,
                 active_idx == Some(i) && !is_parked,
                 idle_ms,
             );
@@ -4281,7 +4297,7 @@ impl App {
                 SetTimer(
                     w,
                     SCAN_TIMER,
-                    scan_interval_ms(host_live, user_idle_ms()),
+                    scan_interval_ms(host_live, GetForegroundWindow() == w, user_idle_ms()),
                     None,
                 );
             }
@@ -6521,27 +6537,50 @@ fn badge_sample_quiet_period_and_qq_parked_throttle() {
 
 #[test]
 fn background_sampling_slows_down_when_hidden_or_idle() {
-    // 当前正在看的账号保持 450ms 轮询节奏；后台账号、收进托盘、用户长时间无输入时逐级降频。
-    assert_eq!(badge_sample_interval(true, true, 0), Duration::from_millis(0));
+    // 宿主可见且在前台时永不降频：用户可能只是没碰鼠标而在看消息。
     assert_eq!(
-        badge_sample_interval(true, false, 0),
+        badge_sample_interval(true, true, true, 0),
+        Duration::from_millis(0)
+    );
+    assert_eq!(
+        badge_sample_interval(true, true, true, USER_IDLE_SLOW_MS * 4),
+        Duration::from_millis(0)
+    );
+    // 后台账号（切到别的账号、宿主仍在最前）只做小幅降频。
+    assert_eq!(
+        badge_sample_interval(true, true, false, USER_IDLE_SLOW_MS),
+        Duration::from_millis(700)
+    );
+    // 宿主不在前台且长时间无输入：逐级降频。
+    assert_eq!(
+        badge_sample_interval(true, false, false, 0),
         Duration::from_millis(700)
     );
     assert_eq!(
-        badge_sample_interval(false, true, 0),
-        Duration::from_millis(1200)
-    );
-    assert_eq!(
-        badge_sample_interval(true, true, USER_IDLE_SLOW_MS),
+        badge_sample_interval(true, false, true, USER_IDLE_SLOW_MS),
         Duration::from_millis(1500)
     );
     assert_eq!(
-        badge_sample_interval(false, false, USER_IDLE_SLOW_MS - 1),
+        badge_sample_interval(true, false, false, USER_IDLE_SLOW_MS - 1),
+        Duration::from_millis(700)
+    );
+    assert_eq!(
+        badge_sample_interval(true, false, false, USER_IDLE_SLOW_MS),
+        Duration::from_millis(2200)
+    );
+    // 收进托盘：基准降频，长时间无输入时进一步放缓。
+    assert_eq!(
+        badge_sample_interval(false, false, true, 0),
         Duration::from_millis(1200)
     );
-    assert_eq!(scan_interval_ms(true, 0), 1800);
-    assert_eq!(scan_interval_ms(false, 0), 4000);
-    assert_eq!(scan_interval_ms(true, USER_IDLE_SLOW_MS), 4000);
+    assert_eq!(
+        badge_sample_interval(false, false, true, USER_IDLE_SLOW_MS),
+        Duration::from_millis(2700)
+    );
+    assert_eq!(scan_interval_ms(true, true, USER_IDLE_SLOW_MS * 4), 1800);
+    assert_eq!(scan_interval_ms(true, false, 0), 1800);
+    assert_eq!(scan_interval_ms(false, false, 0), 4000);
+    assert_eq!(scan_interval_ms(true, false, USER_IDLE_SLOW_MS), 4000);
 }
 
 #[test]

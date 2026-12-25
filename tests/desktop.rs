@@ -2020,6 +2020,10 @@ fn test_desktop(tag: &str, test: impl FnOnce(&Path, &Path, &str)) {
         test(&exe, &mock, &label);
         fs::remove_file(exe).unwrap();
         fs::remove_file(mock).unwrap();
+        // 程序会留下配置备份等附属文件（focus.json.bak、.bak.tmp 等），逐个清理后再删目录。
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
         fs::remove_dir(dir).unwrap();
         SetThreadDesktop(old);
         CloseDesktop(desktop);

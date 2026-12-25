@@ -398,6 +398,10 @@ impl Settings {
                 format!("json.corrupt-{stamp}-{attempt}")
             };
             let preserved = path.with_extension(ext);
+            // fs::rename 在 Windows 上会覆盖同名文件：已存在就换下一个名字，绝不丢掉更早的损坏副本。
+            if preserved.exists() {
+                continue;
+            }
             if fs::rename(path, &preserved).is_ok() {
                 let shown = preserved
                     .file_name()
