@@ -3180,7 +3180,13 @@ impl Client {
         } else {
             GetAncestor(fg, GA_ROOT)
         };
-        let host_active = !fg.is_null() && (fg == host || fg_root == host);
+        // 非输入桌面没有系统前台窗口，只允许活动宿主或热区确实命中宿主时显示。
+        let host_active = fg == host || fg_root == host || (fg.is_null() && {
+            let hit = close_overlay_screen_rect(self.kind, e.pane)
+                .map(|(x, y, w, h)| WindowFromPoint(POINT { x: x + w / 2, y: y + h / 2 }))
+                .unwrap_or(null_mut());
+            hit == e.overlay || (!hit.is_null() && GetAncestor(hit, GA_ROOT) == host)
+        });
         let show = visible
             && !e.parked
             && !e.hidden_by_close
@@ -4882,9 +4888,29 @@ unsafe fn send_real_click(scope: ClickScope, br: windows::Win32::Foundation::REC
         return false;
     }
     let (x, y) = ((br.left + br.right) / 2, (br.top + br.bottom) / 2);
-    // 目标点必须落在客户端窗口自身或其子窗口上，没有被宿主或其它窗口盖住。
-    let hit = WindowFromPoint(POINT { x, y });
-    if hit.is_null() || !(hit == scope.hwnd || IsChild(scope.hwnd, hit) != 0) {
+    // Alt+↓ 松键可能比到达目标慢一拍。用户正在拖动、按键或遮住目标时不能发送点击。
+    let modifiers = || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .iter().any(|&k| GetAsyncKeyState(k as i32) < 0);
+    for _ in 0..8 {
+        if !modifiers() {
+            break;
+        }
+        if !sleep_until_cancel(20, cancel_gen) {
+            return false;
+        }
+    }
+    let ready = || {
+        let hit = WindowFromPoint(POINT { x, y });
+        !hit.is_null()
+            && (hit == scope.hwnd || IsChild(scope.hwnd, hit) != 0)
+            && is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid)
+            && GetForegroundWindow() == scope.host
+            && !modifiers()
+            && [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                .iter().all(|&k| GetAsyncKeyState(k as i32) >= 0)
+            && focus_gen_active(cancel_gen)
+    };
+    if !ready() {
         return false;
     }
     let mut saved = POINT::default();
@@ -4904,18 +4930,23 @@ unsafe fn send_real_click(scope: ClickScope, br: windows::Win32::Foundation::REC
             },
         },
     };
-    let down = mouse(MOUSEEVENTF_LEFTDOWN);
-    let pressed = SendInput(1, &down, size_of::<INPUT>() as i32) == 1;
-    // 无论中途是否被取消，按键一旦按下就必须补一个抬起，绝不把列表留在按住状态。
-    let held = pressed && sleep_until_cancel(18, cancel_gen);
-    let up = mouse(MOUSEEVENTF_LEFTUP);
-    let released = SendInput(1, &up, size_of::<INPUT>() as i32) == 1;
+    let inputs = [mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)];
+    let mut current = POINT::default();
+    let sent = if ready() && GetCursorPos(&mut current) != 0 && current.x == x && current.y == y {
+        SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32)
+    } else {
+        0
+    };
+    // 仅在系统接收按下但未接收抬起时补发，不干扰用户自己的鼠标状态。
+    if sent == 1 {
+        SendInput(1, &inputs[1], size_of::<INPUT>() as i32);
+    }
     // 光标仍停在点击点时才还原；用户此刻正在移动鼠标则不打扰。
     let mut now = POINT::default();
     if GetCursorPos(&mut now) != 0 && now.x == x && now.y == y {
         let _ = SetCursorPos(saved.x, saved.y);
     }
-    pressed && held && released && focus_gen_active(cancel_gen)
+    sent == 2 && focus_gen_active(cancel_gen)
 }
 
 unsafe fn activate_uia_element(
@@ -5066,11 +5097,19 @@ fn pack_size(w: i32, h: i32) -> isize {
 }
 
 fn is_wechat_chat_tab_name(name: &str) -> bool {
-    let t = name.trim();
-    t.starts_with("微信")
-        || t.starts_with("聊天")
-        || t.to_ascii_lowercase().starts_with("chats")
-        || t.eq_ignore_ascii_case("wechat")
+    let t = name.trim().to_ascii_lowercase();
+    ["微信", "聊天", "chats", "wechat"].iter().any(|prefix| {
+        let Some(suffix) = t.strip_prefix(*prefix) else { return false };
+        let suffix = suffix.trim();
+        if suffix.is_empty() {
+            return true;
+        }
+        let count = suffix.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+            .or_else(|| suffix.strip_prefix('（').and_then(|s| s.strip_suffix('）')))
+            .unwrap_or(suffix).trim();
+        let digits = count.strip_suffix('+').unwrap_or(count);
+        !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+    })
 }
 
 unsafe fn wechat_table_has_session_cells(
@@ -5185,8 +5224,6 @@ unsafe fn ensure_wechat_session_list(
         .ok_or(())
     {
         let len = all.Length().unwrap_or(0).min(12);
-        let mut fallback = None;
-        let mut best_y = i32::MAX;
         for idx in 0..len {
             if !focus_gen_active(cancel_gen) {
                 return None;
@@ -5204,13 +5241,6 @@ unsafe fn ensure_wechat_session_list(
             if is_wechat_chat_tab_name(&name) {
                 return click_and_wait(&btn);
             }
-            if br.top < best_y {
-                best_y = br.top;
-                fallback = Some(btn);
-            }
-        }
-        if let Some(btn) = fallback {
-            return click_and_wait(&btn);
         }
     }
     None
@@ -5743,6 +5773,10 @@ unsafe fn focus_unread_with_retry(
     templates: &mut Option<badge::Templates>,
     cancel_gen: u64,
 ) -> Option<Option<usize>> {
+    // 关闭微信直达时也禁止 UIA Invoke/Select 及导航切页，保留跨账号切换。
+    if kind == Kind::WeChat && !WECHAT_UNREAD_CLICK.load(Ordering::Relaxed) {
+        return None;
+    }
     let delays: &[u64] = if after_current {
         &[30]
     } else {
@@ -6150,6 +6184,10 @@ fn unread_session_filtering_rules() {
     assert!(is_wechat_chat_tab_name("WeChat"));
     assert!(!is_wechat_chat_tab_name("通讯录"));
     assert!(!is_wechat_chat_tab_name("发现"));
+    assert!(is_wechat_chat_tab_name("微信（12）"));
+    assert!(!is_wechat_chat_tab_name("微信支付"));
+    assert!(!is_wechat_chat_tab_name("聊天记录"));
+    assert!(!is_wechat_chat_tab_name("微信 (abc)"));
 
     for (x, y) in [(589, 184), (3225, 674), (-1920, -40), (0, 0)] {
         let lp = pack_screen_point(x, y);

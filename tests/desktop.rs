@@ -2237,7 +2237,11 @@ fn mixed_desktop() {
         let action = |id| send(host, WM_COMMAND, id, 0);
         let select = |i| send(host, WM_APP + 4, i, 0);
         let pulse = || send(host, WM_APP + 7, 0, 0);
-        let tray = || send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        // 这些是独立的托盘点击，不能落入系统双击去重时间窗。
+        let tray = || {
+            thread::sleep(Duration::from_millis((GetDoubleClickTime().clamp(250, 500) + 80) as u64));
+            send(host, WM_APP + 1, 1, WM_LBUTTONUP as _)
+        };
         let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
         let flash = |w: HWND| send(host, shell, (HSHELL_HIGHBIT | HSHELL_REDRAW) as _, w as _);
         wait_for("one WeChat, two QQ main windows only", || {
@@ -2754,7 +2758,17 @@ fn isolated_desktop() {
             println!("PASS: detach clears unread and rejects stale samples across reattachment");
             send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
             assert_ne!(IsWindowVisible(host), 0);
-            let saved_bounds = rect(host);
+            // Windows 允许窗口略大于工作区，重启时按工作区边界收回。
+            let saved = rect(host);
+            let mut mi = MONITORINFO::default();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            assert_ne!(GetMonitorInfoW(MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST), &mut mi), 0);
+            let work = mi.rcWork;
+            let width = (saved.right - saved.left).min(work.right - work.left);
+            let height = (saved.bottom - saved.top).min(work.bottom - work.top);
+            let left = saved.left.clamp(work.left, work.right - width);
+            let top = saved.top.clamp(work.top, work.bottom - height);
+            let saved_bounds = RECT { left, top, right: left + width, bottom: top + height };
             send(first, MOCK_SUB_RENDER, 3, 0);
             wait_for("park before exit", || GetAncestor(first, GA_ROOT) != host);
             let old_surface = GetAncestor(first, GA_ROOT);
@@ -8144,12 +8158,14 @@ fn embedded_resize_sidebar_has_no_black_flash() {
                 (px(100), h / 2),
             ]
         };
+        let dw = (work.right - work.left - base_w).clamp(0, 180);
+        let dh = (work.bottom - work.top - base_h).clamp(0, 130);
         let steps: &[(i32, i32, i32, i32)] = &[
-            (base_x, base_y, base_w + 60, base_h + 60),
-            (base_x, base_y, base_w + 60, base_h + 130),
-            (base_x, base_y, base_w + 140, base_h + 130),
-            (base_x, base_y, base_w + 140, base_h + 40),
-            (base_x - 40, base_y - 30, base_w + 180, base_h + 100),
+            (base_x, base_y, base_w + dw / 3, base_h + dh / 2),
+            (base_x, base_y, base_w + dw / 3, base_h + dh),
+            (base_x, base_y, base_w + dw * 3 / 4, base_h + dh),
+            (base_x, base_y, base_w + dw * 3 / 4, base_h + dh / 3),
+            (base_x - 40, base_y - 30, base_w + dw, base_h + dh * 3 / 4),
             (base_x, base_y, base_w, base_h),
         ];
         send(host, WM_ENTERSIZEMOVE, 0, 0);

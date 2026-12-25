@@ -2812,16 +2812,9 @@ impl App {
         if !c.valid() || c.parked() || c.hidden_by_close() {
             return;
         }
-        // 已由 MSAA 接管的飞书系账号：切号、恢复、点击后立即补读一次，不走像素补采。
+        // 把连续焦点、点击和恢复事件合并成一次快速补读，避免阻塞同队列的账号切换。
         if c.kind == Kind::Feishu && self.msaa_active(c) {
-            if let Some(e) = &c.embedded {
-                let _ = self.account_tx.try_send(client::UiaRequest::FeishuUnread {
-                    hwnd: c.hwnd as usize,
-                    pid: c.pid,
-                    generation: c.generation,
-                    pane: e.pane as usize,
-                });
-            }
+            SetTimer(self.host, FAST_BADGE_TIMER, 90, None);
             return;
         }
         if c.kind != Kind::Feishu && !c.unread() {
@@ -2849,6 +2842,9 @@ impl App {
         if self.clients[i].kind == Kind::Feishu
             && self.msaa_active(&self.clients[i])
         {
+            if self.clients[i].valid() && !self.clients[i].parked() && !self.clients[i].hidden_by_close() {
+                self.poll_msaa(i, 0, true);
+            }
             return;
         }
         let now = Instant::now();
@@ -3018,11 +3014,15 @@ impl App {
                 return;
             }
         }
-        if self_triggered {
+        // 明确的原生还原事件可能紧跟最小化和离屏停靠发生。
+        // 只接纳主窗自身、宿主可见且已最小化的还原，后台焦点变化不能唤醒托盘。
+        let native_restore = event == EVENT_SYSTEM_MINIMIZEEND && c.hwnd == hwnd
+            && IsIconic(self.host) != 0 && IsWindowVisible(self.host) != 0;
+        if self_triggered && !native_restore {
             return;
         }
         let host_hidden_or_min = IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0;
-        if host_hidden_or_min && parked_before {
+        if host_hidden_or_min && parked_before && !native_restore {
             // 已停靠到屏外表面的账号仍可能在迁移/重绘时产生前景或焦点事件；
             // 宿主已收起时必须忽略，否则会把 FocusWindow 从托盘自动弹出。
             return;
@@ -4405,6 +4405,7 @@ impl App {
                 return Some(self.pulse.state_bits() | ((self.total_unread() as isize) << 8));
             }
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
+                client::cancel_focus_unread();
                 self.hover_card.hide();
                 // 失活时收起顶层关闭热区，避免它残留为其它应用上方的可点击区域；
                 // 重新激活时由下方分支按当前活动账号补回。
@@ -4552,6 +4553,9 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW => {
+                if wp == 0 {
+                    client::cancel_focus_unread();
+                }
                 KillTimer(w, PARK_TIMER);
                 PostMessageW(w, RESIZE, 0, 0);
                 return None;
@@ -5853,6 +5857,9 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
         } else {
             match m {
             WM_SIZE => {
+                if wp as u32 == SIZE_MINIMIZED {
+                    client::cancel_focus_unread();
+                }
                 PostMessageW(w, RESIZE, 0, 0);
                 Some(0)
             }
