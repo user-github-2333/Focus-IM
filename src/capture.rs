@@ -159,7 +159,7 @@ impl OffscreenCapture {
                             .CreateTexture2D(&desc, None, Some(&mut cache))
                             .is_ok()
                         {
-                            self.latest = cache.flatten();
+                            self.latest = cache;
                             self.staging = None;
                         }
                     }
@@ -213,7 +213,7 @@ impl OffscreenCapture {
             self.device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging))
                 .ok()?;
-            self.staging = staging.flatten().map(|s| (s, w, h));
+            self.staging = staging.map(|s| (s, w, h));
         }
         let (staging, _, _) = self.staging.as_ref()?;
         let source_box = D3D11_BOX {
