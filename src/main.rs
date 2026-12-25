@@ -63,6 +63,9 @@ const WECHAT_INPUT_QUIET_MS: u64 = 250;
 const QQ_INPUT_QUIET_MS: u64 = 350;
 const SWITCH_QUIET_MS: u64 = 750;
 const WECHAT_SWITCH_QUIET_MS: u64 = 250;
+// 飞书系只走屏幕 BitBlt 采样，切回账号后约 0.3s 即可读到新帧；
+// 冷静期需短于快速补采间隔（380ms），让切回后的首次快速补采不被跳过。
+const FEISHU_SWITCH_QUIET_MS: u64 = 320;
 const QQ_PARKED_SAMPLE_MS: u64 = 1350;
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -139,27 +142,27 @@ fn fast_badge_allow_full(kind: Kind) -> bool {
     matches!(kind, Kind::WeChat | Kind::Qq | Kind::Feishu)
 }
 
-fn switch_quiet_ms(is_qq: bool) -> u64 {
-    if is_qq {
-        SWITCH_QUIET_MS
-    } else {
-        WECHAT_SWITCH_QUIET_MS
+fn switch_quiet_ms(kind: Kind) -> u64 {
+    match kind {
+        Kind::WeChat => WECHAT_SWITCH_QUIET_MS,
+        Kind::Feishu => FEISHU_SWITCH_QUIET_MS,
+        _ => SWITCH_QUIET_MS,
     }
 }
 
 fn should_skip_badge_sample(
-    is_qq: bool,
+    kind: Kind,
     parked: bool,
     now: Instant,
     switch_quiet_at: Option<Instant>,
     last_sample: Option<Instant>,
 ) -> bool {
     if switch_quiet_at.is_some_and(|t| {
-        now.saturating_duration_since(t) < Duration::from_millis(switch_quiet_ms(is_qq))
+        now.saturating_duration_since(t) < Duration::from_millis(switch_quiet_ms(kind))
     }) {
         return true;
     }
-    is_qq
+    kind == Kind::Qq
         && parked
         && last_sample.is_some_and(|last| {
             now.saturating_duration_since(last) < Duration::from_millis(QQ_PARKED_SAMPLE_MS)
@@ -1417,6 +1420,9 @@ impl App {
                 }
             }
         }
+        if matches!(work, DeferredWork::Switch { .. }) {
+            self.schedule_fast_badge();
+        }
     }
 
     unsafe fn layout_inner(&mut self, reorder: bool) -> bool {
@@ -1893,6 +1899,10 @@ impl App {
             }
             self.schedule_fit_retry(true);
         }
+        // 切回/选中账号后立刻安排一次快速补采：飞书系此时已回到宿主可见区，可直接屏幕采样；
+        // 微信/QQ 在有未读时也能尽快刷新，不再干等切号冷静期 + 450ms 轮询。
+        // 若切号因采样暂停而延后，则由 finish_deferred_work 在布局完成后补排。
+        self.schedule_fast_badge();
     }
 
     unsafe fn select_account(&mut self, i: usize) {
@@ -2048,10 +2058,18 @@ impl App {
 
     unsafe fn probe_accounts(&mut self) {
         let now = Instant::now();
+        let host_live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
+        let active_id = self.active_id;
         for c in &mut self.clients {
             let need_account = c.account.is_none() && c.account_probes < client::ACCOUNT_AUTO_PROBES;
             // 后台账号也要补采，但不能从重叠的桌面位置取图。
+            // 飞书系禁止 PrintWindow，只有独立窗口或当前可见且未停靠的账号能屏幕取头像；
+            // 其余情况先跳过，避免无头像的账号每 2 秒反复入队探测/下载。
+            let feishu_can_capture = c.kind != Kind::Feishu
+                || c.embedded.is_none()
+                || (active_id == Some(c.id) && host_live && !c.parked());
             let need_avatar = prepare_avatar_probe(c, now)
+                && feishu_can_capture
                 && IsIconic(c.hwnd) == 0
                 && IsWindowVisible(c.hwnd) != 0
                 && IsIconic(GetAncestor(c.hwnd, GA_ROOT)) == 0;
@@ -2462,7 +2480,13 @@ impl App {
             let now = Instant::now();
             let is_chromium = c.kind.chromium();
             let is_parked = c.parked();
-            // 用户正在与当前活跃前台窗口交互的静默期内（微信 250ms / Chromium 350ms）跳过其 PrintWindow，后台窗口照常采样。
+            // 飞书系（润工作 / 飞书 / Lark）禁止向运行中的客户端调用 PrintWindow：
+            // 只在当前账号、宿主可见且未停靠时用屏幕 BitBlt 采样。停靠/托盘/被遮挡期间
+            // 不入队、不改写未读数，保留上一次结果，恢复可见后由快速补采立即刷新。
+            if c.kind == Kind::Feishu && !(active_idx == Some(i) && host_live && !is_parked) {
+                continue;
+            }
+            // 用户正在与当前活跃前台窗口交互的静默期内（微信 250ms / Chromium 350ms）跳过其采样，后台窗口照常采样。
             if active_idx == Some(i)
                 && host_live
                 && !is_parked
@@ -2474,7 +2498,7 @@ impl App {
             }
             let Some(e) = &mut c.embedded else { continue };
             if should_skip_badge_sample(
-                is_chromium,
+                c.kind,
                 is_parked,
                 now,
                 self.switch_quiet_at,
@@ -2512,6 +2536,9 @@ impl App {
         }
     }
 
+    // 安排一次当前账号的快速补采：切号、宿主从托盘/最小化恢复、重新激活、点击或焦点变化后，
+    // 不必等下一个 450ms 轮询。微信/QQ 只在已有未读时快速补采（读后清零）；
+    // 飞书系走毫秒级的屏幕 BitBlt，新消息 0→1 与读后清零都允许快速补采。
     unsafe fn schedule_fast_badge(&self) {
         if IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
             return;
@@ -2519,12 +2546,17 @@ impl App {
         let Some(c) = self.current() else {
             return;
         };
-        if !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
+        if !c.valid() || c.parked() || c.hidden_by_close() {
+            return;
+        }
+        if c.kind != Kind::Feishu && !c.unread() {
             return;
         }
         let is_chromium = c.kind.chromium();
-        if is_chromium
-            && should_skip_badge_sample(true, false, Instant::now(), self.switch_quiet_at, None)
+        // 飞书系冷静期（320ms）短于快速补采间隔（380ms），由 sample_fast_badge 再兜底校验。
+        if c.kind != Kind::Feishu
+            && is_chromium
+            && should_skip_badge_sample(c.kind, false, Instant::now(), self.switch_quiet_at, None)
         {
             return;
         }
@@ -2546,13 +2578,25 @@ impl App {
         }) {
             return;
         }
-        if !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
+        if !c.valid() || c.parked() || c.hidden_by_close() {
+            return;
+        }
+        if c.kind != Kind::Feishu && !c.unread() {
             return;
         }
         let Some(e) = &mut c.embedded else {
             return;
         };
-        if should_skip_badge_sample(is_chromium, false, now, self.switch_quiet_at, e.last_badge_sample) {
+        if should_skip_badge_sample(c.kind, false, now, self.switch_quiet_at, e.last_badge_sample) {
+            // 快速补采撞上切号冷静期时延迟到冷静期结束，而不是丢弃这次补采。
+            if let Some(t) = self.switch_quiet_at {
+                let quiet = Duration::from_millis(switch_quiet_ms(c.kind));
+                let elapsed = now.saturating_duration_since(t);
+                if elapsed < quiet {
+                    let wait = (quiet - elapsed).as_millis().clamp(1, u32::MAX as u128) as u32;
+                    SetTimer(self.host, FAST_BADGE_TIMER, wait, None);
+                }
+            }
             return;
         }
         self.sampler.send(badge::Request {
@@ -3177,6 +3221,8 @@ impl App {
         }
         self.layout();
         self.flush_pending_close_toast();
+        // 从托盘/最小化恢复后立即补采当前账号，飞书系无需等下一轮 450ms 轮询。
+        self.schedule_fast_badge();
         if !has_blocked_hidden {
             if let Some(idx) = self.active_index() {
                 if self.clients[idx].embedded.is_some() && !self.clients[idx].hidden_by_close() {
@@ -4105,6 +4151,8 @@ impl App {
                 for (i, c) in self.clients.iter().enumerate() {
                     c.resync_close_overlay(active_idx == Some(i));
                 }
+                // 宿主重新激活/回到前台：被遮挡期间飞书系保留旧未读值，这里立即安排屏幕补采。
+                self.schedule_fast_badge();
                 if self.focus_current_client(true) {
                     return Some(0);
                 }
@@ -4197,6 +4245,10 @@ impl App {
                     if (restored || GetFocus() == w) && (GetActiveWindow() == w || GetFocus() == w) {
                         self.focus_current_client(true);
                     }
+                }
+                // 取消最小化/恢复窗口后布局已把停靠的飞书系迁回宿主，立即补采当前账号。
+                if !self.resizing {
+                    self.schedule_fast_badge();
                 }
             }
             WM_MOVE if !self.resizing && IsIconic(w) == 0 => {
@@ -5992,81 +6044,107 @@ fn free_number_reuses_smallest_gap() {
 fn badge_sample_quiet_period_and_qq_parked_throttle() {
     assert_eq!(input_quiet_ms(false), 250);
     assert_eq!(input_quiet_ms(true), 350);
-    assert_eq!(switch_quiet_ms(false), 250);
-    assert_eq!(switch_quiet_ms(true), 750);
+    assert_eq!(switch_quiet_ms(Kind::WeChat), 250);
+    assert_eq!(switch_quiet_ms(Kind::Qq), 750);
+    assert_eq!(switch_quiet_ms(Kind::Feishu), FEISHU_SWITCH_QUIET_MS);
+    assert!(FEISHU_SWITCH_QUIET_MS < QQ_FAST_BADGE_MS as u64);
     assert_eq!(QQ_PARKED_SAMPLE_MS, 1350);
     assert_eq!(fast_badge_ms(false), 280);
     assert_eq!(fast_badge_ms(true), 380);
     assert!(fast_badge_allow_full(Kind::WeChat));
     assert!(fast_badge_allow_full(Kind::Qq));
+    assert!(fast_badge_allow_full(Kind::Feishu));
 
     let t0 = Instant::now();
     let switch_at = Some(t0);
     // 微信切号冷静期 250ms：249ms 内跳过，250ms 放行。
-    assert!(should_skip_badge_sample(false, false, t0, switch_at, None));
+    assert!(should_skip_badge_sample(Kind::WeChat, false, t0, switch_at, None));
     assert!(should_skip_badge_sample(
-        false,
+        Kind::WeChat,
         false,
         t0 + Duration::from_millis(WECHAT_SWITCH_QUIET_MS - 1),
         switch_at,
         None
     ));
     assert!(!should_skip_badge_sample(
-        false,
+        Kind::WeChat,
         false,
         t0 + Duration::from_millis(WECHAT_SWITCH_QUIET_MS),
         switch_at,
         None
     ));
+    // 飞书系（润工作）切回后 320ms 放行，早于 380ms 的快速补采，切回后首帧补采不被跳过。
+    assert!(should_skip_badge_sample(
+        Kind::Feishu,
+        false,
+        t0 + Duration::from_millis(FEISHU_SWITCH_QUIET_MS - 1),
+        switch_at,
+        None
+    ));
+    assert!(!should_skip_badge_sample(
+        Kind::Feishu,
+        false,
+        t0 + Duration::from_millis(QQ_FAST_BADGE_MS as u64),
+        switch_at,
+        None
+    ));
+    // 后台 parked 飞书系不受 QQ 的 1350ms 降频限制（实际也不会入队）。
+    assert!(!should_skip_badge_sample(
+        Kind::Feishu,
+        true,
+        t0 + Duration::from_millis(QQ_PARKED_SAMPLE_MS - 1),
+        switch_at,
+        Some(t0)
+    ));
     // QQ 切号冷静期仍保持 750ms：250ms/749ms 跳过（含前台快速补采路径 parked=false），750ms 放行。
     assert!(should_skip_badge_sample(
-        true,
+        Kind::Qq,
         false,
         t0 + Duration::from_millis(QQ_FAST_BADGE_MS as u64),
         switch_at,
         None
     ));
     assert!(should_skip_badge_sample(
-        true,
+        Kind::Qq,
         true,
         t0 + Duration::from_millis(WECHAT_SWITCH_QUIET_MS),
         switch_at,
         None
     ));
     assert!(should_skip_badge_sample(
-        true,
+        Kind::Qq,
         true,
         t0 + Duration::from_millis(SWITCH_QUIET_MS - 1),
         switch_at,
         None
     ));
     let after_quiet = t0 + Duration::from_millis(SWITCH_QUIET_MS);
-    assert!(!should_skip_badge_sample(false, false, after_quiet, switch_at, None));
-    assert!(!should_skip_badge_sample(true, true, after_quiet, switch_at, None));
+    assert!(!should_skip_badge_sample(Kind::WeChat, false, after_quiet, switch_at, None));
+    assert!(!should_skip_badge_sample(Kind::Qq, true, after_quiet, switch_at, None));
     // 后台 parked QQ 在 1350ms 周期内降频跳过，非 parked QQ 或 parked 微信不受此限制。
     assert!(should_skip_badge_sample(
-        true,
+        Kind::Qq,
         true,
         after_quiet + Duration::from_millis(QQ_PARKED_SAMPLE_MS - 1),
         switch_at,
         Some(after_quiet)
     ));
     assert!(!should_skip_badge_sample(
-        true,
+        Kind::Qq,
         true,
         after_quiet + Duration::from_millis(QQ_PARKED_SAMPLE_MS),
         switch_at,
         Some(after_quiet)
     ));
     assert!(!should_skip_badge_sample(
-        true,
+        Kind::Qq,
         false,
         after_quiet + Duration::from_millis(100),
         switch_at,
         Some(after_quiet)
     ));
     assert!(!should_skip_badge_sample(
-        false,
+        Kind::WeChat,
         true,
         after_quiet + Duration::from_millis(100),
         switch_at,

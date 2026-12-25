@@ -174,9 +174,22 @@ unsafe fn fill_pane_bg(w: HWND, dc: HDC, r: &RECT) {
     DeleteObject(brush as _);
 }
 
-// 微信 4.2.x 客户区右上角关闭按钮实测几何（96 DPI 下 44×40 DIP，贴客户区右边界与顶边）。
+// 客户区右上角原生关闭按钮 × 的实测几何（96 DPI 下的 DIP，贴客户区右边界与顶边）：
+// 微信 4.2.x 标题栏高 40 px @125%、按钮宽约 55 px（44×32 DIP）；
+// 飞书系（润工作 / 飞书 / Lark）标题栏高 35 px @125%、按钮宽约 42 px（34×28 DIP）。
+// 关闭热区与原生 × 命中区一一对应，悬停 chip（30×26 DIP）在热区内居中，
+// 因而 chip 中心与原生 × 中心对齐，且不会溢出标题栏。
 const WECHAT_CLOSE_BTN_W_DIP: i32 = 44;
-const WECHAT_CLOSE_BTN_H_DIP: i32 = 40;
+const WECHAT_CLOSE_BTN_H_DIP: i32 = 32;
+const FEISHU_CLOSE_BTN_W_DIP: i32 = 34;
+const FEISHU_CLOSE_BTN_H_DIP: i32 = 28;
+
+fn close_btn_size_dip(kind: Kind) -> (i32, i32) {
+    match kind {
+        Kind::Feishu => (FEISHU_CLOSE_BTN_W_DIP, FEISHU_CLOSE_BTN_H_DIP),
+        _ => (WECHAT_CLOSE_BTN_W_DIP, WECHAT_CLOSE_BTN_H_DIP),
+    }
+}
 const OVERLAY_CLASS: *const u16 = w!("FocusWindow.CloseOverlay");
 const CLOSE_HOVER_CLASS: *const u16 = w!("FocusWindow.CloseHover");
 const OVERLAY_HOST_PROP: *const u16 = w!("FocusWindow.CloseOverlayHost");
@@ -894,8 +907,10 @@ unsafe fn pane_client_child(pane: HWND) -> HWND {
     null_mut()
 }
 
-// 关闭热区矩形：pane 客户区右上角 44×40 DIP；pane 过小时不显示，避免遮住主体内容。
+// 关闭热区矩形：对齐 pane 客户区右上角原生 × 命中区（微信 44×32 DIP，飞书系 34×28 DIP）；
+// pane 过小时不显示，避免遮住主体内容。
 fn close_overlay_rect(
+    kind: Kind,
     origin_x: i32,
     origin_y: i32,
     width: i32,
@@ -903,8 +918,9 @@ fn close_overlay_rect(
     dpi: i32,
 ) -> Option<(i32, i32, i32, i32)> {
     let dpi = dpi.max(96);
-    let bw = ui::scale(WECHAT_CLOSE_BTN_W_DIP, dpi);
-    let bh = ui::scale(WECHAT_CLOSE_BTN_H_DIP, dpi);
+    let (w_dip, h_dip) = close_btn_size_dip(kind);
+    let bw = ui::scale(w_dip, dpi);
+    let bh = ui::scale(h_dip, dpi);
     if width <= bw || height <= bh {
         return None;
     }
@@ -912,7 +928,10 @@ fn close_overlay_rect(
 }
 
 // 关闭热区屏幕坐标：随宿主移动/缩放实时重算。
-unsafe fn close_overlay_screen_rect(pane: HWND) -> Option<(i32, i32, i32, i32)> {
+unsafe fn close_overlay_screen_rect(
+    kind: Kind,
+    pane: HWND,
+) -> Option<(i32, i32, i32, i32)> {
     let mut pane_client = RECT::default();
     if GetClientRect(pane, &mut pane_client) == 0 {
         return None;
@@ -922,6 +941,7 @@ unsafe fn close_overlay_screen_rect(pane: HWND) -> Option<(i32, i32, i32, i32)> 
         return None;
     }
     close_overlay_rect(
+        kind,
         origin.x,
         origin.y,
         pane_client.right,
@@ -2511,7 +2531,7 @@ impl Client {
                 && IsWindowVisible(e.pane) != 0
                 && !e.parked
             {
-                if let Some((x, y, w, h)) = close_overlay_screen_rect(e.pane) {
+                if let Some((x, y, w, h)) = close_overlay_screen_rect(self.kind, e.pane) {
                     SetWindowPos(
                         e.overlay,
                         null_mut(),
@@ -3151,7 +3171,7 @@ impl Client {
             && IsWindowVisible(host) != 0
             && IsIconic(host) == 0;
         let rect = if show {
-            close_overlay_screen_rect(e.pane)
+            close_overlay_screen_rect(self.kind, e.pane)
         } else {
             None
         };
@@ -3740,6 +3760,12 @@ unsafe fn capture_avatar_from_rect(
                 return result;
             }
         }
+    }
+    // 飞书系（润工作 / 飞书 / Lark）绝不回退 PrintWindow：屏幕可见且未被遮挡时上面已用 BitBlt 取图，
+    // 停靠到屏外、托盘隐藏或被遮挡时直接放弃本次像素头像采集（保留已有头像，切回前台后再补采），
+    // 避免向运行中的 Chromium 客户端同步索要重绘帧造成卡顿。
+    if kind == Kind::Feishu {
+        return None;
     }
     if !stable() || rb.x > cr.right || rb.y > cr.bottom {
         return None;
@@ -6987,20 +7013,43 @@ mod identity_tests {
 
     #[test]
     fn close_overlay_rect_sticks_to_top_right_and_scales_with_dpi() {
-        // 关闭热区固定在 pane 客户区右上角 44×40 DIP，DPI 缩放后仍贴右边与顶边。
+        // 关闭热区贴 pane 客户区右上角，尺寸对齐各自原生标题栏的 × 命中区：
+        // 微信 44×32 DIP，飞书系（润工作 / 飞书 / Lark）34×28 DIP。
         assert_eq!(
-            close_overlay_rect(110, 0, 1810, 1020, 96),
-            Some((1876, 0, 44, 40))
+            close_overlay_rect(Kind::WeChat, 110, 0, 1810, 1020, 96),
+            Some((1876, 0, 44, 32))
         );
-        for dpi in [96, 120, 144, 192] {
-            let bw = ui::scale(WECHAT_CLOSE_BTN_W_DIP, dpi);
-            let bh = ui::scale(WECHAT_CLOSE_BTN_H_DIP, dpi);
-            let (x, y, w, h) = close_overlay_rect(-9, 20, 1000, 800, dpi).unwrap();
-            assert_eq!((w, h), (bw, bh));
-            assert_eq!((x + w, y), (-9 + 1000, 20));
-            // pane 小到放不下热区时隐藏，不遮挡主体内容。
-            assert_eq!(close_overlay_rect(-9, 20, bw, 800, dpi), None);
-            assert_eq!(close_overlay_rect(-9, 20, 1000, bh, dpi), None);
+        assert_eq!(
+            close_overlay_rect(Kind::Feishu, 110, 0, 1810, 1020, 96),
+            Some((1886, 0, 34, 28))
+        );
+        // 125% DPI 实测：微信 55×40 px（标题栏高 40 px），润工作 43×35 px（标题栏高 35 px）。
+        assert_eq!(
+            close_overlay_rect(Kind::WeChat, 0, 0, 1000, 800, 120),
+            Some((945, 0, 55, 40))
+        );
+        assert_eq!(
+            close_overlay_rect(Kind::Feishu, 0, 0, 1000, 800, 120),
+            Some((957, 0, 43, 35))
+        );
+        for (kind, w_dip, h_dip) in [
+            (Kind::WeChat, WECHAT_CLOSE_BTN_W_DIP, WECHAT_CLOSE_BTN_H_DIP),
+            (Kind::Feishu, FEISHU_CLOSE_BTN_W_DIP, FEISHU_CLOSE_BTN_H_DIP),
+        ] {
+            for dpi in [96, 120, 144, 192] {
+                let bw = ui::scale(w_dip, dpi);
+                let bh = ui::scale(h_dip, dpi);
+                let (x, y, w, h) = close_overlay_rect(kind, -9, 20, 1000, 800, dpi).unwrap();
+                assert_eq!((w, h), (bw, bh));
+                assert_eq!((x + w, y), (-9 + 1000, 20));
+                // 悬停 chip（30×26 DIP）在热区内居中后必须完整落在热区（即原生标题栏）内。
+                let chip_w = (CLOSE_CHIP_W_DIP * dpi as f32 / 96.0).round() as i32;
+                let chip_h = (CLOSE_CHIP_H_DIP * dpi as f32 / 96.0).round() as i32;
+                assert!(chip_w <= bw && chip_h <= bh);
+                // pane 小到放不下热区时隐藏，不遮挡主体内容。
+                assert_eq!(close_overlay_rect(kind, -9, 20, bw, 800, dpi), None);
+                assert_eq!(close_overlay_rect(kind, -9, 20, 1000, bh, dpi), None);
+            }
         }
     }
 }

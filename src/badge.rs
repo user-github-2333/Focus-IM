@@ -757,9 +757,10 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     };
     // QQ 的 D3D 窗口仅在合成帧中绘制角标。读取前后都校验容器归属。
     let composed = || capture(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0);
-    // 飞书系（尤其润工作）在宿主前台可见时优先直接从屏幕读取左上角角标区：
-    // 不再向运行中的润工作发送 PrintWindow/WM_PRINT，也能拿到 Chromium 最新帧。
-    // 仅当整个角标区都在虚拟屏幕内且完全属于该窗口时才采信，被遮挡或离屏停靠时返回 None 走原路径。
+    // 飞书系（尤其润工作）在宿主前台可见时直接从屏幕读取左上角角标区：
+    // 绝不向运行中的润工作发送 PrintWindow/WM_PRINT（Chromium 会同步等待渲染帧，耗时数百 ms 到数秒，
+    // 还会阻塞单线程采样队列，拖慢当前活跃账号的未读响应），只读取屏幕合成后的最新帧。
+    // 仅当整个角标区都在虚拟屏幕内且完全属于该窗口时才采信，被遮挡或离屏停靠时返回 None。
     let screen_visible = || -> Option<Badge> {
         let mut origin = POINT::default();
         if ClientToScreen(w, &mut origin) == 0 {
@@ -858,10 +859,9 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     let result = match kind {
         Kind::Qq if allow_full => composed(),
         Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
-        Kind::Feishu if allow_full => screen_visible()
-            .or_else(composed)
-            .or_else(|| capture(w, PW_CLIENTONLY, 0, 0)),
-        Kind::Feishu => capture(w, PW_CLIENTONLY, 0, 0),
+        // 飞书系只走屏幕 BitBlt：返回 None 时调用方保留上一次未读结果，绝不回退 PrintWindow。
+        Kind::Feishu if allow_full => screen_visible(),
+        Kind::Feishu => None,
         Kind::DingTalk if allow_full => {
             composed().or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
         }
