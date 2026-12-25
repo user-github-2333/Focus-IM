@@ -5844,12 +5844,6 @@ unsafe fn initial_bounds(settings: &Settings, dpi: i32) -> (i32, i32, i32, i32) 
 
 unsafe fn run() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    // 诊断模式：在单实例检测之前执行并退出，不加载配置、不注册托盘、不接入任何窗口。
-    let raw_args: Vec<String> = std::env::args().collect();
-    if let Some(at) = raw_args.iter().position(|a| a == "--probe-capture") {
-        capture::probe(&raw_args[at + 1..]);
-        return;
-    }
     let startup_args = updater::parse_startup_args(std::env::args());
     if let Some(old_pid) = startup_args.updated_from {
         if let Ok(exe) = std::env::current_exe() {

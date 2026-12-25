@@ -66,7 +66,10 @@ unsafe fn root_of(hwnd: HWND) -> Option<IAccessible> {
     let mut ptr: *mut core::ffi::c_void = null_mut();
     // OBJID_CLIENT
     AccessibleObjectFromWindow(WinHwnd(hwnd), 0xFFFF_FFFFu32, &IAccessible::IID, &mut ptr).ok()?;
-    IAccessible::from_raw(ptr)
+    if ptr.is_null() {
+        return None;
+    }
+    Some(IAccessible::from_raw(ptr))
 }
 
 // 直接子对象（跳过简单子元素）。一次跨进程调用取回全部子项，再逐个取位置。
