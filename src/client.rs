@@ -1164,6 +1164,17 @@ enum WindowMatch {
     QqClassic,
 }
 
+// 微信 4.x 的截图选区/标注浮层与“置顶截图”窗口和主窗口同进程、同类名甚至同标题，
+// 只能靠窗口样式区分（Weixin 4.2 实测）：
+// - 主窗口：style=0x96c70000（含 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX），exstyle=0x100，不置顶；
+// - 截图选区/标注浮层：style=0x96000000（无边框、不可缩放），exstyle=0x8（WS_EX_TOPMOST）；
+// - 置顶截图：style 与主窗口相同，exstyle=0x108（额外带 WS_EX_TOPMOST）。
+fn is_wechat_main_frame(style: u32, exstyle: u32) -> bool {
+    style & (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX)
+        == (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX)
+        && exstyle & WS_EX_TOPMOST == 0
+}
+
 fn classify_qq_window(style: u32, width: i32, height: i32, dpi: i32) -> Option<QqWindowMode> {
     if style & WS_THICKFRAME == 0 {
         return None;
@@ -1180,10 +1191,11 @@ fn classify_qq_window(style: u32, width: i32, height: i32, dpi: i32) -> Option<Q
 
 unsafe fn classify_window_raw(w: HWND, require_visible: bool) -> Option<WindowMatch> {
     let style = GetWindowLongW(w, GWL_STYLE) as u32;
+    let exstyle = GetWindowLongW(w, GWL_EXSTYLE) as u32;
     if (require_visible && IsWindowVisible(w) == 0)
         || !GetWindow(w, GW_OWNER).is_null()
         || style & WS_CHILD != 0
-        || GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
+        || exstyle & WS_EX_TOOLWINDOW != 0
     {
         return None;
     }
@@ -1193,8 +1205,8 @@ unsafe fn classify_window_raw(w: HWND, require_visible: bool) -> Option<WindowMa
     let mut pid = 0;
     GetWindowThreadProcessId(w, &mut pid);
     let path = process_image_path(pid);
-    let is_qt_like = (class.starts_with("Qt") && class.ends_with("QWindowIcon"))
-        || class == "WeChatMainWndForPC";
+    let wechat_qt = class.starts_with("Qt") && class.ends_with("QWindowIcon");
+    let is_qt_like = wechat_qt || class == "WeChatMainWndForPC";
     let is_chrome = class == "Chrome_WidgetWin_1"
         && (style & WS_THICKFRAME != 0)
         && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null()).is_null();
@@ -1204,6 +1216,10 @@ unsafe fn classify_window_raw(w: HWND, require_visible: bool) -> Option<WindowMa
             return None;
         };
         if Kind::WeChat.matches_path(path) {
+            // 排除微信 4.x 的截图选区浮层与置顶截图窗口，避免被自动收入成额外账号。
+            if wechat_qt && !is_wechat_main_frame(style, exstyle) {
+                return None;
+            }
             (Some(Kind::WeChat), false)
         } else if Kind::DingTalk.matches_path(path) {
             (Some(Kind::DingTalk), false)
@@ -5836,6 +5852,26 @@ fn classify_qq_window_distinguishes_efficiency_classic_and_ignored() {
         );
         assert_eq!(classify_qq_window(eff_style, min_eff_w, min_h - 1, dpi), None);
     }
+}
+
+#[test]
+fn wechat_main_frame_excludes_screenshot_overlay_and_pinned_window() {
+    // 真机实测（Weixin 4.2.1 @120 DPI）：主窗口不置顶且具备可缩放/最小化/最大化边框。
+    let main_style = 0x96c7_0000u32;
+    let main_ex = WS_EX_WINDOWEDGE;
+    assert!(is_wechat_main_frame(main_style, main_ex));
+    // 截图选区/标注浮层：全屏无边框，缺少缩放与最大化边框且置顶。
+    let overlay_style = 0x9600_0000u32;
+    assert!(!is_wechat_main_frame(overlay_style, WS_EX_TOPMOST));
+    // 置顶截图：样式与主窗口相同，但额外带 WS_EX_TOPMOST。
+    assert!(!is_wechat_main_frame(
+        main_style,
+        WS_EX_WINDOWEDGE | WS_EX_TOPMOST
+    ));
+    // 缺少主窗口框架要素的 Qt 窗口同样不接入。
+    assert!(!is_wechat_main_frame(main_style & !WS_THICKFRAME, main_ex));
+    assert!(!is_wechat_main_frame(main_style & !WS_MAXIMIZEBOX, main_ex));
+    assert!(!is_wechat_main_frame(main_style & !WS_MINIMIZEBOX, main_ex));
 }
 
 #[test]
