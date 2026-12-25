@@ -373,8 +373,8 @@ struct App {
     download_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pending_apply: Option<(updater::ReleaseInfo, std::path::PathBuf)>,
     updating: bool,
-    // 飞书系未读数经 MSAA 读取时的轮询状态（按窗口句柄）。
-    msaa: HashMap<usize, MsaaPoll>,
+    // 同一窗口重新接入后，旧一轮的采样结果和接管状态都不能复用。
+    msaa: HashMap<(usize, u64), MsaaPoll>,
 }
 
 // available：客户端已确认开放辅助功能树（带启动参数启动）；last：上次请求时间；
@@ -383,6 +383,27 @@ struct MsaaPoll {
     available: bool,
     last: Option<Instant>,
     misses: u32,
+}
+
+impl MsaaPoll {
+    // 像素采样可能比 MSAA 请求更早发出、却更晚完成。
+    fn accept(&mut self, accessibility: bool) -> bool {
+        if accessibility {
+            self.available = true;
+            self.misses = 0;
+        }
+        accessibility || !self.available
+    }
+}
+
+#[test]
+fn late_screen_samples_cannot_clear_accessibility_counts() {
+    let mut poll = MsaaPoll { available: false, last: None, misses: 3 };
+    assert!(poll.accept(false));
+    assert!(poll.accept(true));
+    assert_eq!(poll.misses, 0);
+    assert!(!poll.accept(false));
+    assert!(poll.accept(true));
 }
 
 thread_local! {
@@ -517,7 +538,7 @@ impl App {
                 .is_some_and(|e| !e.parked);
         let state = self
             .msaa
-            .entry(hwnd)
+            .entry((hwnd, generation))
             .or_insert(MsaaPoll {
                 available: false,
                 last: None,
@@ -568,8 +589,8 @@ impl App {
     }
 
     // 飞书系账号是否已由 MSAA 接管未读检测。
-    fn msaa_active(&self, hwnd: usize) -> bool {
-        self.msaa.get(&hwnd).is_some_and(|s| s.available)
+    fn msaa_active(&self, c: &Client) -> bool {
+        self.msaa.get(&(c.hwnd as usize, c.generation)).is_some_and(|s| s.available)
     }
 
     fn has_available_update(&self) -> bool {
@@ -2177,8 +2198,9 @@ impl App {
             }
             keep
         });
-        self.msaa
-            .retain(|hwnd, _| self.clients.iter().any(|c| c.hwnd as usize == *hwnd));
+        self.msaa.retain(|&(hwnd, generation), _| {
+            self.clients.iter().any(|c| c.hwnd as usize == hwnd && c.generation == generation)
+        });
         let reattach = std::mem::take(&mut self.pending_reattach);
         let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
         // 首次扫描只处理启动策略（首启统一接入 / --startup 接入 / 更新后精确恢复），
@@ -2767,7 +2789,7 @@ impl App {
             return;
         }
         // 已由 MSAA 接管的飞书系账号：切号、恢复、点击后立即补读一次，不走像素补采。
-        if c.kind == Kind::Feishu && self.msaa_active(c.hwnd as usize) {
+        if c.kind == Kind::Feishu && self.msaa_active(c) {
             if let Some(e) = &c.embedded {
                 let _ = self.account_tx.try_send(client::UiaRequest::FeishuUnread {
                     hwnd: c.hwnd as usize,
@@ -2801,7 +2823,7 @@ impl App {
         };
         // 飞书系未读已由 MSAA 提供时，像素补采不再参与，避免两路结果交替造成闪烁。
         if self.clients[i].kind == Kind::Feishu
-            && self.msaa_active(self.clients[i].hwnd as usize)
+            && self.msaa_active(&self.clients[i])
         {
             return;
         }
@@ -4404,13 +4426,6 @@ impl App {
             badge::RESULT_READY => {
                 let mut changed = false;
                 while let Ok(res) = self.badge_rx.try_recv() {
-                    if res.accessibility {
-                        // 客户端已开放辅助功能树：此后飞书系未读完全由 MSAA 提供，不再截图。
-                        if let Some(state) = self.msaa.get_mut(&res.hwnd) {
-                            state.available = true;
-                            state.misses = 0;
-                        }
-                    }
                     if let Some(c) = self.clients.iter_mut().find(|c| {
                         c.kind == res.kind
                             && c.hwnd as usize == res.hwnd
@@ -4419,6 +4434,13 @@ impl App {
                             && c.embedded.as_ref().is_some_and(|e| e.pane as usize == res.pane)
                             && c.valid()
                     }) {
+                        if c.kind == Kind::Feishu {
+                            if let Some(poll) = self.msaa.get_mut(&(res.hwnd, res.generation)) {
+                                if !poll.accept(res.accessibility) {
+                                    continue;
+                                }
+                            }
+                        }
                         let (c_changed, _) = c.set_badge(res.badge);
                         changed |= c_changed;
                     }

@@ -1312,8 +1312,7 @@ fn step_post_attach_sync(
 const GPU_MISSING_DEBOUNCE_COUNT: u8 = 3;
 const GPU_MISSING_DEBOUNCE_MS: u64 = 1500;
 
-// 飞书系窗口未激活或宿主隐藏到托盘时一律停靠到屏外可见表面，
-// 保持 Chromium 持续出帧以便采样左侧「消息」导航角标。
+// 飞书系在后台停靠并隐藏客户端，未读数由辅助功能接口提供。
 fn should_park_feishu(live: bool, selected: bool) -> bool {
     !(live && selected)
 }
@@ -2617,9 +2616,7 @@ impl Client {
                         false
                     }
                 }
-                // 飞书系（尤其润工作）不保证存在 Intermediate D3D Window 子窗；
-                // 隐藏到托盘或切到其他账号时仍须停靠到屏外可见表面，让 Chromium 继续出帧，
-                // 才能从左侧「消息」导航角标采样未读，而不依赖位于 Win11 折叠区的托盘图标。
+                // 润工作不保证存在 Intermediate D3D Window 子窗，按宿主可见性和选中状态停靠。
                 Kind::Feishu => should_park_feishu(live, selected),
                 Kind::WeChat => {
                     has_child(w!("MMUIRenderSubWindowHW"))
@@ -2875,7 +2872,7 @@ impl Client {
                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
             );
         }
-        if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
+        if !e.hidden_parked && (IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0) {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
         }
         let (width, height) = (pane_r.right - pane_r.left, pane_r.bottom - pane_r.top);
@@ -2987,7 +2984,8 @@ impl Client {
     }
     pub unsafe fn inspect_control(&self, resizing: bool) -> Option<ControlAction> {
         let e = self.embedded.as_ref()?;
-        if resizing || !self.valid() || IsHungAppWindow(self.hwnd) != 0 {
+        // 主动隐藏的窗口不应被当成用户点击关闭，也不应在后台触发 SW_RESTORE。
+        if e.hidden_parked || resizing || !self.valid() || IsHungAppWindow(self.hwnd) != 0 {
             return None;
         }
         if IsIconic(self.hwnd) != 0 {
@@ -5798,8 +5796,8 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
         let mut templates: Option<badge::Templates> = None;
         let mut last_focused: std::collections::HashMap<(usize, u64), usize> =
             std::collections::HashMap::new();
-        // 每个飞书系窗口一个 MSAA 读取器；接口指针只在本线程使用。
-        let mut msaa_readers: std::collections::HashMap<usize, msaa::Reader> =
+        // 窗口重新接入时丢弃旧的 COM 节点和清零确认状态。接口指针只在本线程使用。
+        let mut msaa_readers: std::collections::HashMap<(usize, u64), msaa::Reader> =
             std::collections::HashMap::new();
         while let Ok(job) = rx.recv() {
             match job {
@@ -5914,12 +5912,18 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     pane,
                 } => {
                     let mut cur_pid = 0;
-                    if GetWindowThreadProcessId(hwnd as HWND, &mut cur_pid) == 0 || cur_pid != pid {
-                        msaa_readers.remove(&hwnd);
+                    msaa_readers.retain(|&(h, gen), _| {
+                        if h == hwnd { gen == generation } else { IsWindow(h as HWND) != 0 }
+                    });
+                    if GetWindowThreadProcessId(hwnd as HWND, &mut cur_pid) == 0
+                        || cur_pid != pid
+                        || GetParent(hwnd as HWND) as usize != pane
+                    {
+                        msaa_readers.remove(&(hwnd, generation));
                         continue;
                     }
                     let reader = msaa_readers
-                        .entry(hwnd)
+                        .entry((hwnd, generation))
                         .or_insert_with(|| msaa::Reader::new(hwnd));
                     // 读不到（接口未开放或页面切换）时不投递，宿主保留上一次未读结果。
                     if let Some(badge) = reader.read() {
