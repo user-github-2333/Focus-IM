@@ -967,8 +967,9 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 SetPropW(w, w!("MOW_TAB"), tab as HANDLE);
                 if wp == 3 {
                     let list_cls = w!("mmui::XTableView");
+                    // 同一进程只会注册一次 XTableView，先打开「发现」也要能接收切页后的控件通知。
                     let lwc = WNDCLASSW {
-                        lpfnWndProc: Some(DefWindowProcW),
+                        lpfnWndProc: Some(mock_list_proc),
                         hInstance: inst,
                         lpszClassName: list_cls,
                         ..Default::default()
@@ -4228,11 +4229,9 @@ fn wechat_non_chat_pages_return_on_unread_wake() {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
         });
         send(active, MOCK_RESTORE, 0, 0);
-        wait_for("discover page returns to chat and focuses 102", || {
-            IsIconic(host) == 0
-                && in_host(host, active)
-                && send(active, MOCK_LAST_SESSION, 0, 0) == 102
-        });
+        wait_for("native restore on discover page", || IsIconic(host) == 0 && in_host(host, active));
+        wait_for("discover page returns to chat", || GetPropW(active, w!("MOW_WX_PAGE")).is_null());
+        wait_for("restored chat focuses 102", || send(active, MOCK_LAST_SESSION, 0, 0) == 102);
         send(active, WM_SETTEXT, 0, w!("微信") as _);
         wait_for("discover unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
 

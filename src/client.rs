@@ -3180,12 +3180,14 @@ impl Client {
         } else {
             GetAncestor(fg, GA_ROOT)
         };
-        // 非输入桌面没有系统前台窗口，只允许活动宿主或热区确实命中宿主时显示。
+        // 非输入桌面没有系统前台窗口，此时关闭热区必须实际命中本宿主。
         let host_active = fg == host || fg_root == host || (fg.is_null() && {
             let hit = close_overlay_screen_rect(self.kind, e.pane)
                 .map(|(x, y, w, h)| WindowFromPoint(POINT { x: x + w / 2, y: y + h / 2 }))
                 .unwrap_or(null_mut());
-            hit == e.overlay || (!hit.is_null() && GetAncestor(hit, GA_ROOT) == host)
+            // 切换账号先显示新窗再移走旧窗，这一帧命中的可能仍是同一宿主的旧热区。
+            !hit.is_null() && (GetAncestor(hit, GA_ROOT) == host
+                || (GetWindow(hit, GW_OWNER) == host && GetPropW(hit, OVERLAY_HOST_PROP) as HWND == host))
         });
         let show = visible
             && !e.parked

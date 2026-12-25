@@ -3035,7 +3035,8 @@ impl App {
         // 只接纳主窗自身、宿主可见且已最小化的还原，后台焦点变化不能唤醒托盘。
         let native_restore = event == EVENT_SYSTEM_MINIMIZEEND && self.clients[i].hwnd == hwnd
             && IsIconic(self.host) != 0 && IsWindowVisible(self.host) != 0;
-        if self_triggered && !native_restore {
+        // 宿主代为最小化时会异步恢复子窗，它产生的 MINIMIZEEND 不能反向唤醒宿主。
+        if self_triggered {
             return;
         }
         let host_hidden_or_min = IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0;
@@ -4522,6 +4523,7 @@ impl App {
                 KillTimer(w, FIT_TIMER);
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                client::cancel_focus_unread();
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
                 for c in &self.clients {
@@ -4561,6 +4563,7 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
+                client::cancel_focus_unread();
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
                 for c in &self.clients {
@@ -4570,9 +4573,6 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW => {
-                if wp == 0 {
-                    client::cancel_focus_unread();
-                }
                 KillTimer(w, PARK_TIMER);
                 PostMessageW(w, RESIZE, 0, 0);
                 return None;
@@ -5874,9 +5874,6 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
         } else {
             match m {
             WM_SIZE => {
-                if wp as u32 == SIZE_MINIMIZED {
-                    client::cancel_focus_unread();
-                }
                 PostMessageW(w, RESIZE, 0, 0);
                 Some(0)
             }
