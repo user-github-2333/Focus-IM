@@ -18,7 +18,10 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi",
     "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant",
+    "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    # Windows Graphics Capture：飞书系停靠在屏幕外时读取容器表面的合成帧。
+    "Graphics_Capture", "Graphics_DirectX_Direct3D11",
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
