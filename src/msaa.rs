@@ -131,25 +131,31 @@ unsafe fn text_badge(node: &Node) -> Option<Badge> {
         .and_then(|name| parse_badge_name(&name.to_string()))
 }
 
-// 图标项 → 内层可点击区域 → 图标与角标。返回 None 表示节点已失效。
-unsafe fn badge_of_item(item: &Node) -> Option<Badge> {
-    let mut node = item.clone();
-    for _ in 0..3 {
-        let kids = children(&node.acc, 12);
-        for kid in &kids {
-            if kid.w > 0 {
-                if let Some(badge) = text_badge(kid) {
-                    return Some(badge);
-                }
+// 图标项内部逐层查找角标：图标项 → 可点击区域 → 角标容器 → 文本（最多 4 层，
+// 只进入同样很小的子节点，不会碰会话列表或聊天区域）。返回 None 表示节点已失效。
+unsafe fn find_badge(node: &Node, depth: u8, max_w: i32, max_h: i32) -> Option<Badge> {
+    for kid in children(&node.acc, 12) {
+        if kid.w <= 0 {
+            continue;
+        }
+        if let Some(badge) = text_badge(&kid) {
+            return Some(badge);
+        }
+        if depth > 0 && kid.w <= max_w && kid.h <= max_h {
+            if let Some(badge) = find_badge(&kid, depth - 1, max_w, max_h) {
+                return Some(badge);
             }
         }
-        // 角标不在这一层：进入第一个占位的子节点继续找。
-        match kids.into_iter().find(|k| k.w > 0) {
-            Some(next) => node = next,
-            None => return Some(Badge::None),
-        }
     }
-    Some(Badge::None)
+    None
+}
+
+unsafe fn badge_of_item(item: &Node, dpi: i32) -> Option<Badge> {
+    let (max_w, max_h) = (
+        scale(MAX_ITEM_DIP.0, dpi),
+        scale(MAX_ITEM_DIP.1, dpi),
+    );
+    find_badge(item, 4, max_w, max_h).or(Some(Badge::None))
 }
 
 fn scale(dip: i32, dpi: i32) -> i32 {
@@ -189,7 +195,7 @@ impl Reader {
             self.item = self.locate_item();
         }
         let item = self.item.clone()?;
-        let badge = badge_of_item(&item)?;
+        let badge = badge_of_item(&item, self.dpi)?;
         if badge == Badge::None {
             // 定期重扫整条导航栏：页面或布局变化后，新的未读角标可能出现在别的图标上。
             self.idle = self.idle.saturating_add(1);
@@ -256,20 +262,32 @@ impl Reader {
         self.descend().0
     }
 
-    // 在导航栏容器里逐个图标查找数字角标，返回 (图标项, 未读状态)。
+    // 在导航栏容器里找到各图标项，逐个查找数字角标，返回 (图标项, 未读状态)。
     unsafe fn scan_rail(&mut self) -> Option<(Node, Badge)> {
-        let rail = self.descend().1?;
+        let mut node = self.descend().1?;
         let (max_w, max_h) = (
             scale(MAX_ITEM_DIP.0, self.dpi),
             scale(MAX_ITEM_DIP.1, self.dpi),
         );
-        for item in children(&rail.acc, 64) {
-            if item.w <= 0 || item.w > max_w || item.h <= 0 || item.h > max_h {
-                continue;
+        // 图标栏可能套了几层容器：逐层向下，直到某层的子节点是图标大小的项。
+        for _ in 0..8 {
+            let kids = children(&node.acc, 64);
+            let items: Vec<Node> = kids
+                .iter()
+                .filter(|k| k.w > 0 && k.w <= max_w && k.h > 0 && k.h <= max_h)
+                .cloned()
+                .collect();
+            if !items.is_empty() {
+                for item in items {
+                    if let Some(badge @ (Badge::Count(_) | Badge::Dot)) =
+                        badge_of_item(&item, self.dpi)
+                    {
+                        return Some((item, badge));
+                    }
+                }
+                return None;
             }
-            if let Some(badge @ (Badge::Count(_) | Badge::Dot)) = badge_of_item(&item) {
-                return Some((item, badge));
-            }
+            node = kids.into_iter().find(|k| k.w > 0 && k.w <= max_w)?;
         }
         None
     }

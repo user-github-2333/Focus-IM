@@ -535,7 +535,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
 
     for (hit, y, title, desc, on) in [
         (20, 168.0, "展开账号侧栏", "显示备注、平台与窗口状态", !st.snap.collapsed),
-        (21, 226.0, "开机自动启动", "登录 Windows 时在后台启动 Focus Window", st.snap.autostart),
+        (21, 226.0, "开机自动启动", "登录 Windows 时在后台启动 Focus-IM", st.snap.autostart),
         (
             22,
             284.0,
@@ -571,7 +571,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             p.divider,
         );
     }
-    let ver_title = format!("Focus Window v{}", st.snap.current_version);
+    let ver_title = format!("Focus-IM v{}", st.snap.current_version);
     st.canvas.text(&ver_title, [36.0, 419.0, 198.0, 22.0], F_MENU, p.ink);
 
     match &st.snap.update {
@@ -700,7 +700,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         );
     } else {
         st.canvas.text(
-            "配置保存于程序同目录 FocusWindow.json，不含聊天内容。",
+            "配置保存于程序同目录 focus.json，不含聊天内容。",
             [24.0, 534.0, cw - 48.0, 20.0],
             F_SUB,
             p.minor,
@@ -1037,7 +1037,7 @@ unsafe fn sync_dialog_size(w: HWND, width_dip: i32, height_dip: i32) {
 }
 
 // =========================================================================
-// 2b. 400 DIP 场景启动/编辑弹窗（场景保存在 FocusWindow.json）
+// 2b. 400 DIP 场景启动/编辑弹窗（场景保存在 focus.json）
 // =========================================================================
 pub struct ScenarioSnap {
     pub dark: bool,
@@ -1265,7 +1265,7 @@ unsafe fn paint_scenarios(w: HWND, dc: HDC, st: &mut ScenarioState<'_>) {
             );
         } else {
             st.canvas.text(
-                "场景保存于 FocusWindow.json；点击「启动」按配置批量打开客户端。",
+                "场景保存于 focus.json；点击「启动」按配置批量打开客户端。",
                 [24.0, status_y, cw - 48.0, 56.0],
                 F_SUB,
                 p.minor,

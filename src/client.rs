@@ -1221,6 +1221,9 @@ pub struct Embedded {
     pub edge_overlay: HWND,
     pub parked: bool,
     pub hidden_by_close: bool,
+    // 飞书系停靠到后台时由宿主主动隐藏客户端窗口：停在屏幕外但“可见”会让客户端
+    // 认为界面仍开着，把当前会话的新消息直接标成已读。
+    pub hidden_parked: bool,
     pub last_badge_sample: Option<Instant>,
     gpu_child_missing_since: Option<(Instant, u8)>,
     pub attached_at: u64,
@@ -1528,16 +1531,16 @@ pub fn is_elevated() -> bool {
 }
 
 // 根据当前进程与目标客户端令牌的权限级别，给出接入失败的明确原因。
-// 返回 (文案, 是否需要“以管理员身份重启 Focus Window”)。
+// 返回 (文案, 是否需要“以管理员身份重启 Focus-IM”)。
 pub unsafe fn privilege_failure(pid: u32) -> Option<(&'static str, bool)> {
     let host = is_elevated();
     match (host, process_is_elevated(pid)) {
         (false, Some(true)) => Some((
-            "需要管理员权限：请以管理员身份重启 Focus Window 后重试。",
+            "需要管理员权限：请以管理员身份重启 Focus-IM 后重试。",
             true,
         )),
         (true, Some(false)) => Some((
-            "权限不一致：请让 Focus Window 与客户端以相同权限运行后重试。",
+            "权限不一致：请让 Focus-IM 与客户端以相同权限运行后重试。",
             false,
         )),
         _ => None,
@@ -1926,7 +1929,8 @@ impl Embedded {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
         let placement = restore_placement(self.placement, reveal_if_minimized);
-        let want_visible = self.was_visible || reveal_if_minimized;
+        // 由宿主主动隐藏（后台停靠）的窗口解除嵌入时必须重新显示。
+        let want_visible = self.was_visible || reveal_if_minimized || self.hidden_parked;
         if SetWindowPlacement(w, &placement) == 0 && want_visible {
             ShowWindow(w, SW_SHOW);
         } else if want_visible && IsWindowVisible(w) == 0 && IsIconic(w) == 0 {
@@ -2160,6 +2164,7 @@ impl Client {
             edge_overlay: null_mut(),
             parked: false,
             hidden_by_close: false,
+            hidden_parked: false,
             last_badge_sample: None,
             gpu_child_missing_since: None,
             attached_at: 0,
@@ -2643,6 +2648,11 @@ impl Client {
             if !e.surface.is_null() && IsWindow(e.surface) != 0 {
                 ShowWindow(e.surface, SW_HIDE);
             }
+            if e.hidden_parked {
+                // 从后台恢复：先重新显示客户端窗口（不激活），随后由宿主完成聚焦。
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                e.hidden_parked = false;
+            }
             e.parked = false;
             e.gpu_child_missing_since = None;
             e.last_screen_pos.set(None);
@@ -2753,6 +2763,12 @@ impl Client {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        if self.kind == Kind::Feishu {
+            // 飞书系在后台必须真正隐藏：停在屏幕外但“可见”时，客户端会认为界面仍开着，
+            // 把当前会话的新消息直接标成已读。未读数改由 MSAA 读取，窗口隐藏后同样有效。
+            ShowWindow(self.hwnd, SW_HIDE);
+            e.hidden_parked = true;
+        }
         // 离屏停靠后原位置的顶层关闭热区必须收起，避免宿主隐藏/最小化时残留可点击热区。
         self.sync_close_overlay(false);
         if self.kind.chromium() {

@@ -389,7 +389,7 @@ thread_local! {
 }
 
 unsafe fn alert(w: HWND, s: &str) {
-    MessageBoxW(w, wide(s).as_ptr(), w!("Focus Window"), MB_ICONWARNING);
+    MessageBoxW(w, wide(s).as_ptr(), w!("Focus-IM"), MB_ICONWARNING);
 }
 
 impl App {
@@ -1470,9 +1470,9 @@ impl App {
         self.sync_render();
         let unread = self.unread();
         let title = if unread > 0 {
-            format!("Focus Window · {unread} 个窗口有未读消息")
+            format!("Focus-IM · {unread} 个窗口有未读消息")
         } else {
-            "Focus Window".into()
+            "Focus-IM".into()
         };
         let wanted = wide(&title);
         let mut cur = [0u16; 128];
@@ -3501,11 +3501,11 @@ impl App {
     unsafe fn restart_elevated(&mut self) {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         if client::is_elevated() {
-            self.show_toast("Focus Window 已以管理员身份运行");
+            self.show_toast("Focus-IM 已以管理员身份运行");
             return;
         }
         let Ok(exe) = std::env::current_exe() else {
-            self.show_toast("无法定位 Focus Window 程序文件");
+            self.show_toast("无法定位 Focus-IM 程序文件");
             return;
         };
         let exe_str = exe.to_string_lossy().into_owned();
@@ -3537,7 +3537,7 @@ impl App {
             SW_SHOWNORMAL,
         );
         if result as isize <= 32 {
-            self.show_toast("未获得管理员授权，Focus Window 保持原权限运行");
+            self.show_toast("未获得管理员授权，Focus-IM 保持原权限运行");
             return;
         }
         self.save_window_rect();
@@ -4869,7 +4869,7 @@ unsafe fn run_pending_modal(host: HWND) {
                                     dlg,
                                     cur_dark,
                                     "启用开机自动启动？",
-                                    "将在当前用户登录项添加 Focus Window。\n不会自动登录微信、QQ、飞书系或钉钉账号。",
+                                    "将在当前用户登录项添加 Focus-IM。\n不会自动登录微信、QQ、飞书系或钉钉账号。",
                                     "启用",
                                     false,
                                 )
@@ -4949,7 +4949,7 @@ unsafe fn run_pending_modal(host: HWND) {
                                     .unwrap_or(dark)
                             });
                             if let Some(picked) =
-                                desktop::pick_folder(dlg, "选择 Focus Window 的新位置")
+                                desktop::pick_folder(dlg, "选择 Focus-IM 的新位置")
                             {
                                 match desktop::validate_move_target(std::path::Path::new(&picked)) {
                                     Err(msg) => status_msg = Some(msg),
@@ -5066,7 +5066,7 @@ unsafe fn run_pending_modal(host: HWND) {
                     if dialogs::show_confirm(
                         host,
                         cur_dark,
-                        "退出 Focus Window？",
+                        "退出 Focus-IM？",
                         "已接入的窗口将恢复独立运行。\n微信、QQ、飞书系和钉钉会保持登录，不会被关闭。",
                         "退出",
                         true,
@@ -5085,7 +5085,7 @@ unsafe fn run_pending_modal(host: HWND) {
                         host,
                         cur_dark,
                         "关闭所有客户端并退出？",
-                        "将结束微信、QQ、飞书系（含润工作）和钉钉进程，\n并退出 Focus Window。未发送的消息可能丢失。",
+                        "将结束微信、QQ、飞书系（含润工作）和钉钉进程，\n并退出 Focus-IM。未发送的消息可能丢失。",
                         "全部关闭并退出",
                         true,
                     ) {
@@ -5203,7 +5203,7 @@ unsafe fn run_pending_modal(host: HWND) {
                 host,
                 cur_dark,
                 "关闭所有客户端并退出？",
-                "将结束微信、QQ、飞书系（含润工作）和钉钉进程，\n并退出 Focus Window。未发送的消息可能丢失。",
+                "将结束微信、QQ、飞书系（含润工作）和钉钉进程，\n并退出 Focus-IM。未发送的消息可能丢失。",
                 "全部关闭并退出",
                 true,
             ) {
@@ -6015,6 +6015,36 @@ unsafe fn run() {
     } else if let Ok(exe) = std::env::current_exe() {
         updater::cleanup_old_exe_with_retry(&exe, 1, Duration::ZERO);
     }
+    // 从旧版原地更新而来时程序仍叫 FocusWindow.exe：自动改名为 focus.exe，并迁移配置与
+    // 开机自启项，由新文件带上相同的启动参数重新启动；改名失败则按原文件名继续运行。
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if desktop::legacy_exe_rename_needed(&cur_exe) {
+            let dir = cur_exe
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            if let Ok(new_exe) = desktop::stage_move_as(
+                &dir,
+                &cur_exe,
+                Some(std::ffi::OsStr::new(desktop::APP_EXE_NAME)),
+            ) {
+                desktop::retarget_autostart(&cur_exe, &new_exe);
+                if updater::launch_moved_exe(
+                    &new_exe,
+                    windows_sys::Win32::System::Threading::GetCurrentProcessId(),
+                    &cur_exe,
+                    startup_args.startup,
+                    &startup_args.reattach,
+                )
+                .is_ok()
+                {
+                    return;
+                }
+            }
+        } else {
+            desktop::migrate_legacy_autostart();
+        }
+    }
     let existing = FindWindowW(CLASS, null());
     if !existing.is_null() {
         PostMessageW(existing, WM_COMMAND, desktop::OPEN, 0);
@@ -6054,7 +6084,7 @@ unsafe fn run() {
     let host = CreateWindowExW(
         0,
         CLASS,
-        w!("Focus Window"),
+        w!("Focus-IM"),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         x,
         y,

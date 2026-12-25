@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGE_NAME = "multi-open-wechat"
+PACKAGE_NAME = "focus-im"
 
 
 def parse_version(raw: str) -> tuple[int, int, int]:

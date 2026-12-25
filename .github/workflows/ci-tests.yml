@@ -46,7 +46,7 @@ jobs:
 
       - name: Unit tests
         shell: bash
-        run: cargo test --release --locked --bin FocusWindow
+        run: cargo test --release --locked --bin focus
 
       # 两步互不拦截：旧提交可能带着失败的单测，仍需要看到它的集成测试结果。
       - name: Integration tests (isolated desktop, serial)
