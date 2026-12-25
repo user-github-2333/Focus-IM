@@ -375,7 +375,7 @@ impl Settings {
         }
         self.scenarios.as_mut().unwrap()
     }
-    fn decode(bytes: &[u8]) -> serde::Result<Self> {
+    fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         let mut settings: Self = serde_json::from_slice(bytes)?;
         if settings.scenarios.is_none() {
             settings.scenarios = Some(default_scenarios());

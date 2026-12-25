@@ -275,7 +275,7 @@ impl Reader {
 // 名称解析的纯逻辑部分可独立测试。
 #[cfg(test)]
 mod tests {
-    use super::parse_badge_name;
+    use super::{parse_badge_name, Badge};
 
     #[test]
     fn badge_name_parses_counts_dots_and_empty() {
