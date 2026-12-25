@@ -54,10 +54,9 @@ pub enum SettingsAction {
     ElevateRestart,
     RequestExit,
     RequestExitCloseClients,
-    // 打开“程序位置”的选择流程（选文件夹 → 保存并重启 / 下次重启生效 / 取消）。
+    // 打开“程序位置”的选择流程（选文件夹 → 保存并重启 / 下次重启生效 / 取消）；
+    // 选择“保存并重启”时由宿主关闭设置弹窗后执行移动。
     MoveProgram,
-    // 用户选择“保存并重启”：关闭设置弹窗后立即把程序移到指定文件夹并重启。
-    MoveNow(String),
 }
 
 pub enum ManageAction {
