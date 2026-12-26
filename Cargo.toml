@@ -39,6 +39,7 @@ embed-resource = "3"
 windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = true
 strip = true
 codegen-units = 1

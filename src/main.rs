@@ -692,6 +692,7 @@ impl App {
         KillTimer(host, UPDATE_PERIOD_TIMER);
         DeregisterShellHookWindow(host);
         self.pulse.sync(host, false);
+        self.taskbar_badge.set_client(None);
         self.taskbar_badge.sync(host, 0);
         self.tray_popup.hide();
         if self.tray {
@@ -1537,6 +1538,12 @@ impl App {
         self.tray_popup.update_items(self.host, self.dark, unread);
     }
 
+    unsafe fn sync_taskbar(&mut self) {
+        let key = self.current().filter(|c| c.embedded.is_some()).map(|c| (c.pid, c.start_time));
+        self.taskbar_badge.set_client(key);
+        self.taskbar_badge.sync(self.host, self.total_unread());
+    }
+
     unsafe fn update_badges(&mut self) {
         // 有未读或待处理更新时闪烁托盘；有未读时图标轮流显示对应账号头像。
         self.pulse
@@ -1554,7 +1561,7 @@ impl App {
         if cur[..len] != wanted[..wanted.len().saturating_sub(1)] {
             SetWindowTextW(self.host, wanted.as_ptr());
         }
-        self.taskbar_badge.sync(self.host, self.total_unread());
+        self.sync_taskbar();
         self.update_tray();
         self.invalidate_host();
     }
@@ -2851,7 +2858,7 @@ impl App {
         if changed {
             self.update_badges();
         } else {
-            self.taskbar_badge.sync(self.host, self.total_unread());
+            self.sync_taskbar();
         }
     }
 
@@ -3610,6 +3617,7 @@ impl App {
         let host = self.host;
         DeregisterShellHookWindow(host);
         self.pulse.sync(host, false);
+        self.taskbar_badge.set_client(None);
         self.taskbar_badge.sync(host, 0);
         self.tray_popup.hide();
         if self.tray {

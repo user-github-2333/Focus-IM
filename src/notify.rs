@@ -472,7 +472,75 @@ unsafe fn create_avatar_icon(avatar: &client::Avatar, size: i32) -> HICON {
     create_icon_from_bgra(&pixels, dim_i)
 }
 
+// 系统原生 overlay 固定在右下角，不能单独定位上下两个标识。
+// 只更新 Focus 主窗的图标，不改快捷方式、原生客户端或通知区图标。
+unsafe fn platform_logo(pid: u32) -> HICON {
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+    let Some(path) = client::process_image_path(pid) else { return null_mut() };
+    let path = wide(&path.to_string_lossy());
+    let mut large = null_mut();
+    let mut small = null_mut();
+    ExtractIconExW(path.as_ptr(), 0, &mut large, &mut small, 1);
+    if large.is_null() { return small; }
+    if !small.is_null() && small != large { DestroyIcon(small); }
+    large
+}
+
+unsafe fn taskbar_composite(base: HICON, logo: HICON, label: Option<&str>) -> HICON {
+    if base.is_null() || logo.is_null() { return null_mut(); }
+    const N: i32 = 64;
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() { return null_mut(); }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: N, biHeight: -N, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
+            ..Default::default()
+        }, ..Default::default()
+    };
+    let mut bits = null_mut();
+    let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        if !bmp.is_null() { DeleteObject(bmp); }
+        DeleteDC(dc);
+        return null_mut();
+    }
+    let old = SelectObject(dc, bmp);
+    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (N*N) as usize);
+    pixels.fill(0);
+    let mut ok = DrawIconEx(dc, 0, 6, base, 52, 52, 0, null_mut(), DI_NORMAL) != 0;
+    GdiFlush();
+    // 浅色衬底使深色应用图标在深色任务栏上也能看清。
+    for y in 32usize..64 {
+        for x in 32usize..64 {
+            if x.abs_diff(48usize).pow(2) + y.abs_diff(48usize).pow(2) <= 16*16 {
+                pixels[y*64+x] = 0xffffffff;
+            }
+        }
+    }
+    ok &= DrawIconEx(dc, 33, 33, logo, 30, 30, 0, null_mut(), DI_NORMAL) != 0;
+    GdiFlush();
+    if let Some(label) = label {
+        for (i, color) in render_badge_pixels(label, 31).into_iter().enumerate() {
+            if color >> 24 != 0 {
+                pixels[(i / 31)*64 + 33 + i%31] = color;
+            }
+        }
+    }
+    let icon = if ok {
+        create_icon_from_bgra(std::slice::from_raw_parts(bits.cast(), (N*N*4) as usize), N)
+    } else { null_mut() };
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    icon
+}
+
 pub struct TaskbarBadge {
+    client: Option<(u32, u64)>,
+    logo: HICON,
+    composite: HICON,
+    face: Option<u32>,
     list: Option<windows::Win32::UI::Shell::ITaskbarList3>,
     cache: HashMap<(String, i32), HICON>,
     shown: u32,
@@ -484,6 +552,10 @@ impl TaskbarBadge {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         Self {
+            client: None,
+            logo: null_mut(),
+            composite: null_mut(),
+            face: None,
             list: None,
             cache: HashMap::new(),
             shown: 0,
@@ -516,6 +588,30 @@ impl TaskbarBadge {
         }
     }
 
+    pub unsafe fn set_client(&mut self, key: Option<(u32, u64)>) {
+        if key == self.client { return; }
+        self.client = key;
+        self.face = None;
+        self.shown_size = 0;
+        if !self.logo.is_null() { DestroyIcon(self.logo); }
+        self.logo = key.map_or(null_mut(), |(pid, _)| platform_logo(pid));
+    }
+
+    unsafe fn update_face(&mut self, host: HWND, unread: u32) {
+        let count = unread.min(10);
+        if self.face == Some(count) { return; }
+        let base = GetClassLongPtrW(host, GCLP_HICON) as HICON;
+        let new = taskbar_composite(base, self.logo, badge_label(count).as_deref());
+        if !new.is_null() || !self.composite.is_null() {
+            let icon = if new.is_null() { base } else { new };
+            SendMessageW(host, WM_SETICON, ICON_BIG as usize, icon as isize);
+            SendMessageW(host, WM_SETICON, ICON_SMALL as usize, icon as isize);
+        }
+        if !self.composite.is_null() { DestroyIcon(self.composite); }
+        self.composite = new;
+        self.face = Some(count);
+    }
+
     pub unsafe fn sync(&mut self, host: HWND, total_unread: u32) {
         let dpi = GetDpiForWindow(host).clamp(96, 480);
         let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
@@ -532,6 +628,7 @@ impl TaskbarBadge {
     }
 
     unsafe fn apply(&mut self, host: HWND, total_unread: u32, size: i32) {
+        self.update_face(host, total_unread);
         // Explorer 重建或按钮未就绪时可能失败，仅缓存成功的提交。
         self.shown_size = 0;
         if self.list.is_none() {
@@ -541,7 +638,8 @@ impl TaskbarBadge {
             return;
         };
         let whwnd = windows::Win32::Foundation::HWND(host);
-        let icon = if let Some(label) = badge_label(total_unread) {
+        // 复合图标已含右上角数字。取不到平台图标时保留 Windows 原生数字叠加。
+        let icon = if let Some(label) = badge_label(total_unread).filter(|_| self.composite.is_null()) {
             let key = (label.clone(), size);
             let icon = *self
                 .cache
@@ -578,7 +676,7 @@ impl TaskbarBadge {
 
 impl Drop for TaskbarBadge {
     fn drop(&mut self) {
-        for icon in self.cache.values().copied() {
+        for icon in self.cache.values().copied().chain([self.logo, self.composite]) {
             if !icon.is_null() {
                 unsafe {
                     DestroyIcon(icon);
