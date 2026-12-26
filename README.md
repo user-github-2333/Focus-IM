@@ -76,8 +76,8 @@ Windows 11 x64 原生微信 / QQ / 润工作（飞书系）/ 钉钉多账号窗�
 
 项目由 Focus Window 更名为 **Focus-IM**（简称 focus），程序文件名为 `focus.exe`，配置文件为 `focus.json`。
 
-- 从 v1.3.14 及更早版本原地更新后，程序第一次启动时会自动把 `FocusWindow.exe` 改名为 `focus.exe`、把 `FocusWindow.json` 迁移为 `focus.json`，并把开机自启项从 `FocusWindow` 迁移到 `Focus-IM`；迁移完成后旧文件会被清理。
-- 新版本发布时同时提供 `focus.exe` 与 `FocusWindow.exe` 两个同名内容的资产，旧版本的更新器仍能正常完成原地更新。
+- v1.3.14 及更早版本需手动升级：先退出旧版，把下载的 `focus.exe` 改名为 `FocusWindow.exe` 覆盖原文件。程序第一次启动时会自动把它改名为 `focus.exe`、把 `FocusWindow.json` 迁移为 `focus.json`，并把开机自启项从 `FocusWindow` 迁移到 `Focus-IM`；迁移完成后旧文件会被清理。
+- 发布附件只提供 `focus.exe`。v1.3.14 及更早版本的应用内更新按旧文件名 `FocusWindow.exe` 查找附件，会提示“未在最新版本中找到 FocusWindow.exe”，需要按上面的方式手动升级。
 - 手动把新版程序放回旧文件名也能运行：配置优先读取 `focus.json`，不存在时沿用同目录的 `FocusWindow.json`。
 - 窗口类名等内部标识保持 `FocusWindow.*` 不变，不影响使用。
 
