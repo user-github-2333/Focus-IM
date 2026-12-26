@@ -1,3 +1,4 @@
+#![allow(dead_code,unused_imports)]
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
@@ -6495,11 +6496,7 @@ fn schedule_manual_avatar_refresh(c: &mut Client, now: Instant) {
     c.avatar_probe_at = Some(now);
 }
 
-fn main() {
-    unsafe {
-        run();
-    }
-}
+include!("probe_entry.rs");
 
 #[test]
 fn unread_target_prefers_higher_count_then_sidebar_order() {

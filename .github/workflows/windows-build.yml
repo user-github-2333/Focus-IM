@@ -1,4 +1,4 @@
-name: Build Windows
+name: Build Windows taskbar probe
 
 on:
   workflow_dispatch:
@@ -20,23 +20,20 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Compile tests (no run)
-        run: cargo test --release --locked --no-run
-
       - name: Build release
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bin badge-lab
 
       - name: Stage portable EXE
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item -LiteralPath target\release\focus-im.exe -Destination dist\Focus-IM.exe
-          Get-Item dist\Focus-IM.exe | Select-Object Name, Length
-          Get-FileHash dist\Focus-IM.exe -Algorithm SHA256 | Format-List
+          Copy-Item -LiteralPath target\release\badge-lab.exe -Destination dist\BadgeLab.exe
+          Get-Item dist\BadgeLab.exe | Select-Object Name, Length
+          Get-FileHash dist\BadgeLab.exe -Algorithm SHA256 | Format-List
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Focus-IM-windows-x64
-          path: dist/Focus-IM.exe
+          name: BadgeLab-windows-x64
+          path: dist/BadgeLab.exe
           if-no-files-found: error
