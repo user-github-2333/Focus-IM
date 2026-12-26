@@ -4843,7 +4843,6 @@ impl App {
                 }
             }
             _ if m == self.taskbar_btn && m != 0 => {
-                KillTimer(w, TASKBAR_REFRESH_TIMER);
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             _ if m == self.taskbar && m != 0 => {

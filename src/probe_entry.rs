@@ -2,12 +2,22 @@
 #[path="probe_baseline.rs"]
 mod baseline;
 
+unsafe extern "system" fn lab_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    if m == WM_GETICON && FORCE_CLASS.load(Ordering::Relaxed) == 1 {
+        let icon = GetClassLongPtrW(w, if wp == ICON_BIG as usize { GCLP_HICON } else { GCLP_HICONSM });
+        return if icon != 0 { icon as isize } else { GetClassLongPtrW(w, GCLP_HICON) as isize };
+    }
+    DefWindowProcW(w,m,wp,lp)
+}
+static FORCE_CLASS: AtomicU32 = AtomicU32::new(0);
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mode=std::env::args().nth(1).unwrap_or_default();
+        FORCE_CLASS.store(mode.contains("class") as u32, Ordering::Relaxed);
         let module = GetModuleHandleW(null());
         let wc = WNDCLASSW {
-            style: CS_DBLCLKS, hInstance: module, lpfnWndProc: Some(DefWindowProcW),
+            style: CS_DBLCLKS, hInstance: module, lpfnWndProc: Some(lab_proc),
             lpszClassName: w!("BadgeLab.TestButton"),
             hIcon: LoadIconW(module, 101 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
@@ -21,7 +31,7 @@ fn main() {
         let mut group: HWND = null_mut();
         let mut count = 0;
         let mut target: Option<(u32,u64)> = None;
-        let legacy = std::env::args().nth(1).as_deref() == Some("--baseline");
+        let legacy = mode.starts_with("--baseline");
         let mut old = baseline::TaskbarBadge::new();
         let mut new = notify::TaskbarBadge::new();
         ShowWindow(host, SW_SHOWNOACTIVATE);
@@ -62,7 +72,7 @@ fn main() {
                     force = true;
                 }
                 WM_CLOSE => break,
-                m if m == ready => { KillTimer(host,16); force = true; }
+                m if m == ready => { force = true; }
                 _ => { DispatchMessageW(&msg); continue; }
             }
             macro_rules! draw {

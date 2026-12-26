@@ -542,6 +542,8 @@ pub struct TaskbarBadge {
     logo_retry: Option<Instant>,
     composite: HICON,
     previous: HICON,
+    original: Option<(HICON, HICON)>,
+    native_overlay: bool,
     face: Option<u32>,
     list: Option<windows::Win32::UI::Shell::ITaskbarList3>,
     cache: HashMap<(String, i32), HICON>,
@@ -559,6 +561,8 @@ impl TaskbarBadge {
             logo_retry: None,
             composite: null_mut(),
             previous: null_mut(),
+            original: None,
+            native_overlay: false,
             face: None,
             list: None,
             cache: HashMap::new(),
@@ -624,12 +628,20 @@ impl TaskbarBadge {
     unsafe fn update_face(&mut self, host: HWND, unread: u32) {
         let count = unread.min(10);
         if self.face == Some(count) { return; }
-        let base = GetClassLongPtrW(host, GCLP_HICON) as HICON;
+        // 仅主窗使用自己的窗口类。缓存初始资源，不能把上次的角标再合成一遍。
+        let (base, small) = *self.original.get_or_insert_with(|| (
+            GetClassLongPtrW(host, GCLP_HICON) as HICON,
+            GetClassLongPtrW(host, GCLP_HICONSM) as HICON,
+        ));
         let new = taskbar_composite(base, self.logo, badge_label(count).as_deref());
         if !new.is_null() || !self.composite.is_null() {
-            let icon = if new.is_null() { base } else { new };
-            SendMessageW(host, WM_SETICON, ICON_BIG as usize, icon as isize);
-            SendMessageW(host, WM_SETICON, ICON_SMALL as usize, icon as isize);
+            let big_icon = if new.is_null() { base } else { new };
+            let small_icon = if new.is_null() { small } else { new };
+            // 让按窗口和按类取图标的路径一致。移除最后一个账号时还原类的默认图标。
+            SetClassLongPtrW(host, GCLP_HICON, big_icon as isize);
+            SetClassLongPtrW(host, GCLP_HICONSM, small_icon as isize);
+            SendMessageW(host, WM_SETICON, ICON_BIG as usize, big_icon as isize);
+            SendMessageW(host, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
         }
         // 保留上一帧到下次切换，避免异步查询还在使用刚被替换的窗口图标。
         if !self.previous.is_null() {
@@ -645,7 +657,12 @@ impl TaskbarBadge {
         if self.shown == total_unread && self.shown_size == size && self.face.is_some() {
             return;
         }
+        let changed = self.face != Some(total_unread.min(10));
         self.apply(host, total_unread, size);
+        if changed && self.face.is_some() && IsWindowVisible(host) != 0 {
+            // 首次接入、切号或数字变化可能与按钮创建重叠。合并突发变更，仅补交最终状态。
+            SetTimer(host, TASKBAR_REFRESH_TIMER, 350, None);
+        }
     }
 
     pub unsafe fn reapply(&mut self, host: HWND, total_unread: u32) {
@@ -658,7 +675,14 @@ impl TaskbarBadge {
 
     unsafe fn apply(&mut self, host: HWND, total_unread: u32, size: i32) {
         self.update_face(host, total_unread);
-        // Explorer 重建或按钮未就绪时可能失败，仅缓存成功的提交。
+        // Win11 可把系统叠加标放到右上角。仅在没有复合图标时用它兜底显示数字，
+        // 避免双重标识，以及每次切号都向 Explorer 发送无意义的清空请求。
+        let overlay_label = badge_label(total_unread).filter(|_| self.composite.is_null());
+        if overlay_label.is_none() && !self.native_overlay {
+            self.shown = total_unread;
+            self.shown_size = size;
+            return;
+        }
         self.shown_size = 0;
         if self.list.is_none() {
             self.list = Self::connect();
@@ -667,11 +691,7 @@ impl TaskbarBadge {
             return;
         };
         let whwnd = windows::Win32::Foundation::HWND(host);
-        // Explorer 可能使用程序资源或分组图标，单独向任务栏提交当前应用标识。
-        // 主窗的合成图标仍提供右上角数字，并兼容不显示系统叠加图标的设置。
-        let icon = if !self.logo.is_null() && !self.composite.is_null() {
-            self.logo
-        } else if let Some(label) = badge_label(total_unread) {
+        let icon = if let Some(label) = overlay_label {
             let key = (label.clone(), size);
             let icon = *self
                 .cache
@@ -698,6 +718,7 @@ impl TaskbarBadge {
             )
             .is_ok()
         {
+            self.native_overlay = !icon.is_null();
             self.shown = total_unread;
             self.shown_size = size;
         } else {
