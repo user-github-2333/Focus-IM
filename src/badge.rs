@@ -768,11 +768,13 @@ unsafe fn visible_strip(
                 [l, (l + r) / 2, r - 1].iter().all(|x| belongs(sl + x - left, cy))
             })
     };
-    if !uncovered() || ClientToScreen(w, &mut origin) == 0 {
-        return None;
-    }
-    // 校验期间窗口可能被重新停靠/移动，起止坐标一致才继续。
-    if (origin.x + left, origin.y + top) != (sl, st) {
+    // ClientToScreen 会原地修改坐标，每次必须从客户区原点重新转换。
+    // 重复传入已经转换过的 POINT 会把侧栏宽度等偏移累加，误判窗口移动。
+    let stable = || {
+        let mut current = POINT::default();
+        ClientToScreen(w, &mut current) != 0 && current.x == origin.x && current.y == origin.y
+    };
+    if !uncovered() || !stable() {
         return None;
     }
     let (tl, tt, tr, tb) = (0, 0, right - left, bottom - top);
@@ -812,8 +814,7 @@ unsafe fn visible_strip(
             ) != 0
             && GdiFlush() != 0
             && uncovered()
-            && ClientToScreen(w, &mut origin) != 0
-            && (origin.x + left, origin.y + top) == (sl, st);
+            && stable();
         ReleaseDC(null_mut(), screen);
         if blit {
             let mut pixels = Vec::with_capacity(((tr - tl) * (tb - tt)) as usize);
@@ -1055,7 +1056,8 @@ pub(crate) unsafe fn find_row_badge(
             templates,
         )
     };
-    if kind == Kind::Feishu {
+    // 点击目标必须与用户眼前的内容一致，不能使用可能已过期的后台帧。
+    if matches!(kind, Kind::Feishu | Kind::DingTalk) {
         let pixels = visible_strip(w, dc, (min_l, min_t, max_r, max_b), dpi, &boxes);
         DeleteDC(dc);
         return pixels.as_deref().and_then(find);

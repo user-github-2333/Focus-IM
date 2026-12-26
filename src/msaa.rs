@@ -320,19 +320,91 @@ fn list_offset(root_x: i32, row_x: i32, row_width: i32, dpi: i32) -> Option<i32>
         && left <= scale(456, dpi)).then_some(left)
 }
 
-// 只在用户请求直达时重新定位。分组栏展开/收起会改变右边界，不能沿用旧位置。
-pub unsafe fn unread_list_left(hwnd: HWND) -> Option<i32> {
+// 只在前台请求跳转时枚举 messenger 列表的行矩形，不读取会话名或正文。
+// 不假定置顶区的高度、列表宽度或每行取整后的间距。
+pub type RowRect = (i32, i32, i32, i32);
+
+fn visible_session_rows(parent: RowRect, kids: &[RowRect], left: i32, dpi: i32) -> Vec<RowRect> {
+    let (x, top, width, height) = parent;
+    let near = |a: i32, b: i32| a.abs_diff(b) <= scale(3, dpi) as u32;
+    if !near(x, left) || width < scale(160, dpi) || height < scale(90, dpi) {
+        return Vec::new();
+    }
+    // 外层容器可能还包括一行置顶卡片和整个普通列表，不能把置顶区当成一条会话。
+    if kids.iter().any(|&(l,_,w,h)| near(l,left) && near(w,width) && h > scale(86,dpi)) {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = kids.iter().copied().filter(|&(l, t, w, h)| {
+        near(l, left) && near(w, width)
+            && (scale(48, dpi)..=scale(86, dpi)).contains(&h)
+            && t >= top - 1 && t + h <= top + height + 1
+    }).map(|(l,t,w,h)| (l,t,l+w,t+h)).collect();
+    rows.sort_by_key(|r| r.1);
+    if rows.windows(2).any(|pair| pair[1].1 < pair[0].3 - 1) {
+        return Vec::new();
+    }
+    rows
+}
+
+impl Target {
+    unsafe fn session_rows(&self, hwnd: HWND) -> Option<Vec<RowRect>> {
+        let (x, _, width, _) = location(&self.rows[1])?;
+        let mut origin = POINT::default();
+        let mut area = RECT::default();
+        if ClientToScreen(hwnd, &mut origin) == 0 || GetClientRect(hwnd, &mut area) == 0 {
+            return None;
+        }
+        let dpi = self.dpi;
+        let left = list_offset(origin.x, x, width, dpi)?;
+        let mut queue = std::collections::VecDeque::from([self.document.clone()]);
+        for _ in 0..36 {
+            let parent = queue.pop_front()?;
+            let (l,t,w,h) = location(&parent)?;
+            let rect = (l-origin.x, t-origin.y, w,h);
+            let mut kids = Vec::new();
+            for child in children(&parent, 128)? {
+                let Some((l,t,w,h)) = location(&child) else { continue };
+                let (l,t) = (l-origin.x, t-origin.y);
+                kids.push((l,t,w,h));
+                // 沿列表的左边界查找容器，跳过头像、置顶卡片和右侧聊天区。
+                if l <= left + scale(3, dpi) && l+w >= left+scale(160, dpi)
+                    && h >= scale(90, dpi) && t < area.bottom && t+h > 0
+                {
+                    queue.push_back(child);
+                }
+            }
+            let mut rows = visible_session_rows(rect, &kids, left, dpi);
+            rows.retain(|&(l,t,r,b)| l>=0 && r<=area.right+1 && t>=scale(60,dpi) && b<=area.bottom);
+            if !rows.is_empty() {
+                if location(&self.root)? != self.bounds { return None; }
+                return Some(rows);
+            }
+        }
+        None
+    }
+}
+
+pub unsafe fn unread_session_rows(hwnd: HWND) -> Option<(Badge, Vec<RowRect>)> {
     let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
     let (target, badge) = Target::locate(hwnd, dpi)?;
-    if badge == Badge::None {
-        return None;
-    }
-    let (x, _, width, _) = location(&target.rows[0])?;
-    let mut origin = POINT::default();
-    if ClientToScreen(hwnd, &mut origin) == 0 || location(&target.root)? != target.bounds {
-        return None;
-    }
-    list_offset(origin.x, x, width, dpi)
+    if badge == Badge::None { return None; }
+    Some((badge, target.session_rows(hwnd)?))
+}
+
+pub unsafe fn current_unread(hwnd: HWND) -> Option<Badge> {
+    Target::locate(hwnd, GetDpiForWindow(hwnd).clamp(96, 480) as i32).map(|(_, b)| b)
+}
+
+#[test]
+fn measured_session_rows_exclude_pinned_and_clipped_items() {
+    let kids = [(145,260,583,78), (145,338,583,77), (145,415,583,78),
+        (145,183,583,77), (152,95,63,75), (145,493,583,78)];
+    assert_eq!(visible_session_rows((145,260,583,300), &kids,145,120),
+        [(145,260,728,338),(145,338,728,415),(145,415,728,493)]);
+    assert!(visible_session_rows((145,260,583,300), &kids,285,120).is_empty());
+    assert!(visible_session_rows((145,260,583,300), &[kids[0],kids[0]],145,120).is_empty());
+    let shifted = [(340,125,310,60), (340,185,310,60)];
+    assert_eq!(visible_session_rows((340,125,310,145), &shifted,340,96).len(), 2);
 }
 
 impl Reader {

@@ -1491,7 +1491,7 @@ fn titles_and_paths() {
 }
 
 // 只查询程序路径和启动时间，不请求读取进程内存的权限。
-unsafe fn process_image_path(pid: u32) -> Option<PathBuf> {
+pub(crate) unsafe fn process_image_path(pid: u32) -> Option<PathBuf> {
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if process.is_null() {
         return None;
@@ -3543,7 +3543,7 @@ fn qq_item_is_normal_unread(
     has_unread_label: bool,
     has_no_disturb: bool,
 ) -> bool {
-    has_red_badge || (has_unread_label && !has_grey_badge && !has_no_disturb)
+    (has_red_badge || has_unread_label) && !has_grey_badge && !has_no_disturb
 }
 
 unsafe fn variant_bstr(text: &str) -> windows::Win32::System::Variant::VARIANT {
@@ -4940,8 +4940,8 @@ unsafe fn post_client_click(
 // 这里走系统输入队列（SendInput），而不是投递合成的按键消息：按键状态、窗口捕获与激活
 // 流程和用户亲手点击完全一致，Qt 会话列表不会残留“按住 / 拖动”状态（合成消息会导致
 // 该账号的会话列表既不能滚动也点不动）。点击后把光标放回原处。
-unsafe fn send_real_click(scope: ClickScope, br: windows::Win32::Foundation::RECT, cancel_gen: u64) -> bool {
-    if !WECHAT_UNREAD_CLICK.load(Ordering::Relaxed)
+unsafe fn send_real_click(scope: ClickScope, kind: Kind, br: windows::Win32::Foundation::RECT, cancel_gen: u64) -> bool {
+    if (kind == Kind::WeChat && !WECHAT_UNREAD_CLICK.load(Ordering::Relaxed))
         || !focus_gen_active(cancel_gen)
         || br.right <= br.left
         || br.bottom <= br.top
@@ -4962,9 +4962,11 @@ unsafe fn send_real_click(scope: ClickScope, br: windows::Win32::Foundation::REC
             return false;
         }
     }
+    // Chromium 可同时有多个渲染子窗口，交给系统命中当前可见的那个。
+    let initial_hit = WindowFromPoint(POINT { x, y });
     let ready = || {
         let hit = WindowFromPoint(POINT { x, y });
-        !hit.is_null()
+        !hit.is_null() && hit == initial_hit && IsWindowEnabled(hit) != 0
             && (hit == scope.hwnd || IsChild(scope.hwnd, hit) != 0)
             && is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid)
             && GetForegroundWindow() == scope.host
@@ -5004,12 +5006,17 @@ unsafe fn send_real_click(scope: ClickScope, br: windows::Win32::Foundation::REC
     if sent == 1 {
         SendInput(1, &inputs[1], size_of::<INPUT>() as i32);
     }
+    // 允许客户端先消费输入，避免点击还在队列里时就把悬停位置移出会话列表。
+    if sent != 0 {
+        std::thread::sleep(Duration::from_millis(30));
+    }
     // 光标仍停在点击点时才还原；用户此刻正在移动鼠标则不打扰。
     let mut now = POINT::default();
     if GetCursorPos(&mut now) != 0 && now.x == x && now.y == y {
         let _ = SetCursorPos(saved.x, saved.y);
     }
-    sent == 2 && focus_gen_active(cancel_gen)
+    // WM_PARENTNOTIFY 也可能由这次点击触发，投递后禁止再次点击同一位置。
+    sent != 0
 }
 
 unsafe fn activate_uia_element(
@@ -5070,7 +5077,7 @@ unsafe fn activate_uia_element(
                 // UIA 调用在真实微信 4.x 上不生效：改走系统输入队列的真实点击。
                 // 合成按键消息会让 Qt 会话列表残留按压 / 滚动状态，这里不再使用。
                 if let Ok(br) = el.CurrentBoundingRectangle() {
-                    return send_real_click(scope, br, cancel_gen);
+                    return send_real_click(scope, kind, br, cancel_gen);
                 }
             }
             return true;
@@ -5096,7 +5103,7 @@ unsafe fn activate_uia_element(
     // 微信（UIA 不可用或未生效时）用系统输入队列的真实点击；其它客户端保留坐标点击消息。
     if let Ok(br) = el.CurrentBoundingRectangle() {
         if kind == Kind::WeChat {
-            if send_real_click(scope, br, cancel_gen) {
+            if send_real_click(scope, kind, br, cancel_gen) {
                 return true;
             }
         } else {
@@ -5681,95 +5688,30 @@ unsafe fn focus_qq_unread(
     None
 }
 
-// 无 UIA 会话列表的客户端（飞书系/钉钉）按固定几何扫描可见会话行。
-#[derive(Clone, Copy)]
-struct PixelList {
-    // 列表左边界、宽度、首行顶部、行高，单位 DIP。
-    left: i32,
-    width: i32,
-    top: i32,
-    pitch: i32,
-    // 行内红色数字角标相对行矩形的偏移（DIP），负值表示从行右/下边缘回退。
-    badge: (i32, i32, i32, i32),
-    // 点击行时相对行左上角的偏移（DIP）。
-    click: (i32, i32),
-    // 左侧「消息」导航项中心（DIP）。
-    nav: (i32, i32),
-}
+// 润工作用辅助功能测量实际列表行，钉钉只检查前台可见列表。均需在点击前复核红色数字。
+type RowRect = msaa::RowRect;
 
-fn pixel_list(kind: Kind) -> Option<PixelList> {
-    match kind {
-        // 润工作会话列表紧邻可变宽分组栏，左边界由当前消息分组的屏幕坐标确定。
-        // 行高约 62 DIP，首行顶部约 208 DIP。
-        // 头像在行左 +8 DIP，未读数字角标位于头像右上角（行左 +34..62 DIP）。
-        Kind::Feishu => Some(PixelList {
-            left: 0, // 由 MSAA 提供实际像素位置
-            width: 360,
-            top: 208,
-            pitch: 62,
-            badge: (34, 6, 62, 28),
-            click: (85, 22),
-            nav: (100, 120),
-        }),
-        // 钉钉（120 DPI 实测）：导航 0..175px、列表 180..480px（144 DIP 起、宽 240 DIP）；
-        // 标题栏 50px，首行顶部约 90 DIP，行高约 60 DIP；未读数量角标在行尾右侧。
-        Kind::DingTalk => Some(PixelList {
-            left: 144,
-            width: 240,
-            top: 92,
-            pitch: 60,
-            badge: (-52, 20, -6, 52),
-            click: (72, 30),
-            nav: (70, 119),
-        }),
-        _ => None,
-    }
-}
-
-unsafe fn pixel_visible_rows(hwnd: HWND, list: PixelList, left: i32) -> Vec<(i32, i32, i32, i32)> {
-    let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
+fn dingtalk_rows(width: i32, height: i32, dpi: i32) -> Vec<RowRect> {
     let px = |n: i32| (n * dpi + 48) / 96;
-    let mut cr = RECT::default();
-    if GetClientRect(hwnd, &mut cr) == 0 || cr.right <= 0 || cr.bottom <= 0 {
-        return Vec::new();
-    }
-    let right = (left + px(list.width)).min(cr.right);
-    let top = px(list.top);
-    let pitch = px(list.pitch);
-    if right <= left + px(70) || pitch <= px(28) {
-        return Vec::new();
-    }
-    let mut rows = Vec::new();
-    let mut y = top;
-    while y + px(28) <= cr.bottom && rows.len() < 12 {
-        rows.push((left, y, right, (y + pitch).min(cr.bottom)));
-        y += pitch;
-    }
-    rows
+    let (left, right) = (px(144), px(384));
+    if width < right { return Vec::new(); }
+    (0..48).map(|i| (left, px(92 + i*60), right, px(152 + i*60)))
+        .take_while(|r| r.3 <= height).collect()
 }
 
-unsafe fn pixel_click_client(scope: ClickScope, cx: i32, cy: i32, cancel_gen: u64) -> bool {
-    let mut pt = POINT { x: cx, y: cy };
-    if ClientToScreen(scope.hwnd, &mut pt) == 0 {
-        return false;
-    }
-    let hit = WindowFromPoint(pt);
-    if GetForegroundWindow() != scope.host || hit.is_null()
-        || (hit != scope.hwnd && IsChild(scope.hwnd, hit) == 0)
-    {
-        return false;
-    }
-    let br = windows::Win32::Foundation::RECT {
-        left: pt.x - 2,
-        top: pt.y - 2,
-        right: pt.x + 2,
-        bottom: pt.y + 2,
-    };
-    // 飞书系的 Chromium 渲染子窗处于隐藏状态、钉钉直接由 Qt 绘制，坐标点击都投递到主窗口客户区。
-    post_client_click(scope.hwnd, br, cancel_gen, scope)
+#[test]
+fn dingtalk_requires_full_rows_and_scales_from_origin() {
+    assert!(dingtalk_rows(479, 900, 120).is_empty());
+    assert_eq!(dingtalk_rows(1200, 190, 120), [(180,115,480,190)]);
+    assert_eq!(dingtalk_rows(1200, 940, 96).len(), 14);
 }
 
-// 飞书系/钉钉未开放会话列表 UIA，按像素识别行内红色数字角标，再向主窗口投递合成点击。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PixelJump {
+    Confirmed(usize),
+    Dispatched,
+}
+
 unsafe fn focus_pixel_unread(
     scope: ClickScope,
     kind: Kind,
@@ -5777,71 +5719,72 @@ unsafe fn focus_pixel_unread(
     last_pos: Option<usize>,
     templates: &mut Option<badge::Templates>,
     cancel_gen: u64,
-) -> Option<usize> {
+) -> Option<PixelJump> {
     let hwnd = scope.hwnd;
-    let list = pixel_list(kind)?;
-    if !focus_gen_active(cancel_gen) {
-        return None;
-    }
     let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
     let px = |n: i32| (n * dpi + 48) / 96;
-    let left = if kind == Kind::Feishu {
-        if GetForegroundWindow() != scope.host {
-            return None;
+    let ready = || focus_gen_active(cancel_gen)
+        && GetForegroundWindow() == scope.host && GetDpiForWindow(hwnd) as i32 == dpi
+        && is_active_embedded(scope.host, scope.pane, hwnd, scope.pid);
+    let measure = || -> Option<(badge::Badge, Vec<RowRect>)> {
+        if !ready() { return None; }
+        if kind == Kind::Feishu {
+            return msaa::unread_session_rows(hwnd);
         }
-        msaa::unread_list_left(hwnd)?
-    } else {
-        px(list.left)
+        let mut rect = RECT::default();
+        if kind != Kind::DingTalk || GetClientRect(hwnd, &mut rect) == 0 { return None; }
+        Some((badge::Badge::None, dingtalk_rows(rect.right, rect.bottom, dpi)))
     };
-    let rows = pixel_visible_rows(hwnd, list, left);
-    if rows.is_empty() {
-        return None;
-    }
-    let start = if after_current {
-        last_pos.map(|p| p + 1).unwrap_or(0)
-    } else {
-        0
+    let (before, rows) = measure()?;
+    let (offsets, click) = match kind {
+        Kind::Feishu => ((34, 6, 62, 28), (85, 22)),
+        Kind::DingTalk => ((-52, 20, -6, 52), (72, 30)),
+        _ => return None,
     };
+    let start = if after_current { last_pos.map_or(0, |n| n + 1) } else { 0 };
     let tmpl = templates.get_or_insert_with(|| badge::Templates::build());
-    let mut found = if start < rows.len() {
-        badge::find_row_badge(hwnd, kind, &rows[start..], list.badge, tmpl).map(|i| start + i)
-    } else {
-        None
-    };
-    if kind == Kind::DingTalk && found.is_none() && !after_current && focus_gen_active(cancel_gen) {
-        // 可能停留在日历/云文档/工作台等其它模块：先点左侧「消息」导航，再复查列表。
-        if pixel_click_client(scope, px(list.nav.0), px(list.nav.1), cancel_gen) {
-            if !sleep_until_cancel(140, cancel_gen) {
-                return None;
-            }
-            if focus_gen_active(cancel_gen) {
-                found = badge::find_row_badge(hwnd, kind, &rows, list.badge, tmpl);
-            }
-        }
-    }
-    let idx = found?;
-    if !focus_gen_active(cancel_gen) {
-        return None;
-    }
-    let (l, t, _, _) = rows[idx];
-    // 分组、前台或 DPI 已发生变化时，放弃这次点击。
-    if kind == Kind::Feishu && (GetForegroundWindow() != scope.host
-        || GetDpiForWindow(hwnd) as i32 != dpi || msaa::unread_list_left(hwnd)? != left)
+    let idx = start + badge::find_row_badge(hwnd, kind, rows.get(start..)?, offsets, tmpl)?;
+    let row = rows[idx];
+    let mut origin = POINT::default();
+    if ClientToScreen(hwnd, &mut origin) == 0 { return None; }
+    let (now, fresh) = measure()?;
+    if now != before || fresh.get(idx) != Some(&row) || !ready()
+        || badge::find_row_badge(hwnd, kind, &[row], offsets, tmpl) != Some(0)
     {
         return None;
     }
-    // 点击行内文字区域，避开头像资料卡。
-    if pixel_click_client(scope, l + px(list.click.0), t + px(list.click.1), cancel_gen) {
-        if !sleep_until_cancel(60, cancel_gen) {
-            return Some(idx);
-        }
-        return Some(idx);
+    let mut point = POINT { x: row.0 + px(click.0), y: row.1 + px(click.1) };
+    if point.x >= row.2 || point.y >= row.3 || ClientToScreen(hwnd, &mut point) == 0
+        || point.x != origin.x + row.0 + px(click.0) || point.y != origin.y + row.1 + px(click.1)
+        || !ready()
+    {
+        return None;
     }
-    None
+    let br = windows::Win32::Foundation::RECT {
+        left: point.x - 2, top: point.y - 2, right: point.x + 2, bottom: point.y + 2,
+    };
+    if !send_real_click(scope, kind, br, cancel_gen) { return None; }
+    // 只确认观察得到的变化。收到点击后不重试，避免重排时误开下一条。
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(90));
+        if GetForegroundWindow() != scope.host
+            || !is_active_embedded(scope.host, scope.pane, hwnd, scope.pid) { break; }
+        if kind == Kind::Feishu {
+            let next = msaa::current_unread(hwnd);
+            if next == Some(badge::Badge::None)
+                || matches!((before, next), (badge::Badge::Count(n), Some(badge::Badge::Count(m))) if m < n)
+            {
+                return Some(PixelJump::Confirmed(idx));
+            }
+        } else if badge::find_row_badge(hwnd, kind, &[row], offsets, tmpl).is_none() {
+            return Some(PixelJump::Dispatched);
+        }
+    }
+    Some(PixelJump::Dispatched)
 }
 
 unsafe fn focus_unread_with_retry(
-    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    uia: Option<&windows::Win32::UI::Accessibility::IUIAutomation>,
     host: HWND,
     pane: HWND,
     hwnd: HWND,
@@ -5876,11 +5819,15 @@ unsafe fn focus_unread_with_retry(
         };
         let found = match kind {
             Kind::WeChat => {
-                focus_wechat_unread(uia, scope, after_current, last_pos, templates, cancel_gen)
+                focus_wechat_unread(uia?, scope, after_current, last_pos, templates, cancel_gen)
             }
-            Kind::Qq => focus_qq_unread(uia, scope, after_current, last_pos, cancel_gen),
+            Kind::Qq => focus_qq_unread(uia?, scope, after_current, last_pos, cancel_gen),
             Kind::Feishu | Kind::DingTalk => {
-                focus_pixel_unread(scope, kind, after_current, last_pos, templates, cancel_gen)
+                match focus_pixel_unread(scope, kind, after_current, last_pos, templates, cancel_gen) {
+                    Some(PixelJump::Confirmed(pos)) => Some(pos),
+                    Some(PixelJump::Dispatched) => return Some(None),
+                    None => None,
+                }
             }
         };
         if let Some(pos) = found {
@@ -5987,15 +5934,12 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     pane,
                     after_current,
                 } => {
-                    let Some(ref uia) = uia else {
-                        continue;
-                    };
                     if !focus_gen_active(cancel_gen) {
                         continue;
                     }
                     let prev = last_focused.get(&(hwnd, generation)).copied();
                     match focus_unread_with_retry(
-                        uia,
+                        uia.as_ref(),
                         owner as HWND,
                         pane as HWND,
                         hwnd as HWND,
@@ -6237,6 +6181,8 @@ fn unread_session_filtering_rules() {
 
     assert!(qq_item_is_normal_unread(true, false, true, false));
     assert!(qq_item_is_normal_unread(true, false, false, false));
+    assert!(!qq_item_is_normal_unread(true, false, true, true));
+    assert!(!qq_item_is_normal_unread(true, true, true, false));
     assert!(qq_item_is_normal_unread(false, false, true, false));
     assert!(!qq_item_is_normal_unread(false, true, true, false));
     assert!(!qq_item_is_normal_unread(false, false, true, true));
