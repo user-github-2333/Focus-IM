@@ -203,6 +203,24 @@ unsafe fn paint_mock_badge(w: HWND, dc: HDC, has_dot: bool) {
 
 unsafe fn paint_mock_avatar(w: HWND, dc: HDC) {
     let color = GetPropW(w, w!("MOW_AVATAR")) as usize;
+    if color != 0 && !GetPropW(w, w!("MOW_TOPBAR_ONLY")).is_null() {
+        let dpi = GetDpiForWindow(w).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let draw = |l, t, r, b, rgb| {
+            let brush = CreateSolidBrush(rgb);
+            let area = RECT {
+                left: px(85) + px(l), top: px(8) + px(t),
+                right: px(85) + px(r), bottom: px(8) + px(b),
+            };
+            FillRect(dc, &area, brush);
+            DeleteObject(brush);
+        };
+        draw(0, 0, 24, 24, 0xf8f8f8);
+        draw(3, 3, 21, 21, color as u32);
+        draw(5, 4, 8, 20, 0xffffff);
+        draw(17, 17, 23, 23, 0x009900);
+        return;
+    }
     if color != 0 {
         let brush = CreateSolidBrush(color as u32);
         FillRect(dc, &RECT { left: 8, top: 8, right: 32, bottom: 32 }, brush);
@@ -742,6 +760,11 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             0
         }
         MOCK_ACCOUNT => {
+            if wp == 4 {
+                SetPropW(w, w!("MOW_TOPBAR_ONLY"), 1 as HANDLE);
+            } else {
+                RemovePropW(w, w!("MOW_TOPBAR_ONLY"));
+            }
             if lp != 0 {
                 SetPropW(w, w!("MOW_AVATAR"), lp as HANDLE);
                 InvalidateRect(w, null(), 0);
@@ -2041,7 +2064,7 @@ fn test_desktop(tag: &str, test: impl FnOnce(&Path, &Path, &str)) {
         test(&exe, &mock, &label);
         fs::remove_file(exe).unwrap();
         fs::remove_file(mock).unwrap();
-        // 程序会留下配置备份等附属文件（Focus-IM.json.bak、.bak.tmp 等），逐个清理后再删目录。
+        // 逐个清理测试配置及模拟的升级文件后再删目录。
         for entry in fs::read_dir(&dir).unwrap().flatten() {
             let _ = fs::remove_file(entry.path());
         }
@@ -2867,6 +2890,41 @@ fn isolated_desktop() {
             );
             fs::remove_file(config).unwrap();
         }
+    });
+}
+
+#[test]
+fn qq_without_accessible_avatar_uses_its_own_parked_topbar() {
+    test_desktop("qq-topbar", |exe, mock, label| unsafe {
+        let wx = spawn(mock, "--exact mock_window", label);
+        let wa = find(&wx, w!("Qt51514QWindowIcon"));
+        let path = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &path).unwrap();
+        let qq = spawn(&path, "--exact mock_qq_single", label);
+        let q = find(&qq, w!("Chrome_WidgetWin_1"));
+        send(q, MOCK_SUB_RENDER, 4, 1);
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("two distinct accounts", || list_count(host) == 2);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("QQ parked behind WeChat", || {
+            in_host(host, wa) && !GetParent(q).is_null() && GetAncestor(q, GA_ROOT) != host
+        });
+        send(q, MOCK_ACCOUNT, 4, 0x18ed18);
+        assert!(GetPropW(q, w!("MOW_ACC")).is_null());
+        wait_for("QQ topbar pixels reach the sidebar without UIA or activation", || {
+            let (w, _, pixels) = capture_client(host);
+            let pt = hit_pt(host, 1, 1);
+            let center = ((pt >> 16) * w as isize + (pt & 0xffff)) as usize;
+            active_idx(host) == 0 && pixels[center] & 0xffffff == 0x18ed18
+        });
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq);
+        drop(wx);
+        let config = fs::read_to_string(exe.with_extension("json")).unwrap();
+        assert!(!config.contains("qq:account:"), "pixels must not become an account key");
     });
 }
 
@@ -4881,11 +4939,15 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
             exe.with_file_name(n)
         };
         fs::write(&old_exe, b"stale-old-exe").unwrap();
+        let backup = config.with_extension("json.bak");
+        let previous = br#"{"theme":0,"collapsed":true,"window":null,"maximized":false,"order":[],"notes":{},"profiles":{}}"#;
+        fs::write(&config, previous).unwrap();
 
         let prev_app = spawn(exe, "", label);
         let prev_host = find(&prev_app, w!("FocusWindow.Host"));
         wait_for("prev host ready", || IsWindowVisible(prev_host) != 0);
         let prev_pid = prev_app.0.dwProcessId;
+        fs::write(&backup, previous).unwrap();
 
         // 触发旧实例退出，并立刻拉起携带 --updated-from 与 --reattach（仅包含 wx1）的新实例。
         PostMessageW(prev_host, WM_COMMAND, 202, 0);
@@ -4900,6 +4962,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
         wait_for("old exe cleaned up", || !old_exe.exists());
+        wait_for("validated restart removes old config backup", || !backup.exists());
         wait_for("wx1 strictly reattached", || GetAncestor(wx1, GA_ROOT) == host);
         thread::sleep(Duration::from_millis(200));
         assert!(
@@ -4935,9 +4998,11 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         });
         send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("stage7 settings closed", || IsWindow(set_dlg) == 0);
+        assert!(!backup.exists(), "normal settings changes must not create a backup");
 
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(new_app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(!backup.exists(), "normal exit must not create a backup");
         assert!(GetParent(wx1).is_null());
 
         // 重启只恢复原来已接入的窗口，首个三元组指定原活动账号，不能触发未读直达。
@@ -5757,6 +5822,20 @@ fn wm_close_hide_guards_transient_focus_bounce_and_allows_later_wake() {
                 && in_host(host, wx1)
         });
 
+        // 带渲染表面的后台账号会停靠到独立容器。被动焦点不可唤醒，明确还原则应切号。
+        send(wx2, MOCK_SUB_RENDER, 3, 0);
+        PostMessageW(host, WM_CLOSE, 0, 0);
+        wait_for("second account parked while host hidden", || {
+            IsWindowVisible(host) == 0 && GetAncestor(wx2, GA_ROOT) != host && !GetParent(wx2).is_null()
+        });
+        thread::sleep(Duration::from_millis(480));
+        send(host, WM_APP + 5, EVENT_SYSTEM_FOREGROUND as usize, wx2 as isize);
+        assert_eq!(IsWindowVisible(host), 0);
+        send(wx2, MOCK_RESTORE, 0, 0);
+        wait_for("explicit native restore of parked account wakes host", || {
+            IsWindowVisible(host) != 0 && active_idx(host) == idx2 as isize && in_host(host, wx2)
+        });
+        send(wx2, MOCK_SUB_RENDER, 0, 0);
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
         PostMessageW(tray_wnd, WM_CLOSE, 0, 0);

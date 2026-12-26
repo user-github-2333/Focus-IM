@@ -1535,9 +1535,8 @@ pub fn is_elevated() -> bool {
 
 // 根据当前进程与目标客户端令牌的权限级别，给出接入失败的明确原因。
 // 返回 (文案, 是否需要“以管理员身份重启 Focus-IM”)。
-pub unsafe fn privilege_failure(pid: u32) -> Option<(&'static str, bool)> {
-    let host = is_elevated();
-    match (host, process_is_elevated(pid)) {
+fn privilege_failure(host: bool, client: Option<bool>) -> Option<(&'static str, bool)> {
+    match (host, client) {
         (false, Some(true)) => Some((
             "需要管理员权限：请以管理员身份重启 Focus-IM 后重试。",
             true,
@@ -1858,8 +1857,22 @@ fn attach_diagnostic(stage: &str, code: u32, reason: &str) -> String {
     }
 }
 
+fn access_denied_hint(host_elevated: bool, client_elevated: Option<bool>) -> &'static str {
+    match (host_elevated, client_elevated) {
+        (true, Some(true)) => "双方均已是管理员，请检查窗口占用或安全软件拦截",
+        (false, Some(false)) => "双方权限一致，请检查窗口占用或安全软件拦截",
+        _ => "访问被拒绝，请检查两个程序的运行权限",
+    }
+}
+
 #[test]
 fn attach_diagnostic_preserves_stage_and_real_errors_only() {
+    assert!(privilege_failure(false, Some(true)).unwrap().1);
+    assert!(!privilege_failure(true, Some(false)).unwrap().1);
+    assert!(privilege_failure(true, Some(true)).is_none());
+    assert!(access_denied_hint(true, Some(true)).contains("均已是管理员"));
+    assert!(access_denied_hint(false, Some(false)).contains("权限一致"));
+    assert!(!access_denied_hint(true, None).contains("均已是管理员"));
     assert_eq!(attach_diagnostic("嵌入窗口", 5, "访问被拒绝"), "嵌入窗口失败（系统错误 5），访问被拒绝");
     assert_eq!(attach_diagnostic("校验窗口", 0, "窗口已关闭"), "校验窗口失败，窗口已关闭");
 }
@@ -2095,11 +2108,13 @@ impl Client {
     }
     unsafe fn attach_error(&mut self, stage: &str, code: u32, fallback: &str) -> String {
         // 系统错误在调用点立即保存，清理窗口和检查权限都会改变 GetLastError。
-        let (reason, elevate) = if let Some(pair) = privilege_failure(self.pid) {
+        let host = is_elevated();
+        let client = process_is_elevated(self.pid);
+        let (reason, elevate) = if let Some(pair) = privilege_failure(host, client) {
             pair
         } else {
             let hint = match code {
-                ERROR_ACCESS_DENIED => "访问被拒绝，请检查两个程序的运行权限",
+                ERROR_ACCESS_DENIED => access_denied_hint(host, client),
                 ERROR_INVALID_WINDOW_HANDLE => "窗口已关闭或已更换，请刷新后重试",
                 ERROR_TIMEOUT => "客户端未及时响应，请稍后重试",
                 _ => fallback,
@@ -3538,6 +3553,14 @@ fn wechat_cell_status(name: &str) -> WeChatCellStatus {
     }
 }
 
+fn qq_muted_marker(class: &str, label: &str) -> bool {
+    let label = label.trim();
+    class_has_token(class, "no-disturb-icon")
+        || matches!(label, "免打扰" | "消息免打扰")
+        || label.eq_ignore_ascii_case("muted")
+        || label.eq_ignore_ascii_case("do not disturb")
+}
+
 fn qq_item_is_normal_unread(
     has_red_badge: bool,
     has_grey_badge: bool,
@@ -3758,12 +3781,79 @@ impl Avatar {
     }
 }
 
+// QQ NT 的效率模式有时只公开 Chromium 渲染窗口，没有头像控件。
+// 仅在两种已知顶栏布局的头像小矩形内校验：三个外角为底色，右下有独立状态点。
+// 不依赖在线状态颜色，不把普通的文字、工具按钮或空白帧当作账号头像。
+fn qq_topbar_shape(src: &[u8], stride: usize, x: usize, y: usize, side: usize) -> bool {
+    if side < 16 || x + side > stride || (y + side) * stride > src.len() / 4 {
+        return false;
+    }
+    let pixel = |dx: usize, dy: usize| {
+        let p = ((y + dy) * stride + x + dx) * 4;
+        [src[p], src[p + 1], src[p + 2]]
+    };
+    let distance = |a: [u8; 3], b: [u8; 3]| {
+        a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]))
+    };
+    let pad = side / 20;
+    let far = side - 1 - pad;
+    let bg = pixel(pad, pad);
+    if distance(bg, pixel(far, pad)) > 24 || distance(bg, pixel(pad, far)) > 24 {
+        return false;
+    }
+    let dot = side * 20 / 24;
+    let color = pixel(dot, dot);
+    let d = (side / 16).max(1);
+    if distance(bg, color) < 30
+        || [(dot - d, dot), (dot + d, dot), (dot, dot - d), (dot, dot + d)]
+            .into_iter().filter(|&(x, y)| distance(pixel(x, y), color) < 32).count() < 3
+    {
+        return false;
+    }
+    // 浅色头像的个别采样点可能恰好与背景同色，按中心区域占比判断。
+    let core = side / 4..side - side / 4;
+    let mut ink = 0;
+    for dy in core.clone() {
+        for dx in core.clone() {
+            ink += usize::from(distance(pixel(dx, dy), bg) >= 12);
+        }
+    }
+    ink * 10 >= core.len() * core.len()
+}
+
+fn qq_topbar_bounds(dpi: i32, left: i32) -> (i32, i32, i32) {
+    let px = |dip: i32| (dip * dpi.clamp(96, 480) + 48) / 96;
+    (px(left), px(8), px(24))
+}
+
+unsafe fn qq_topbar_avatar(hwnd: HWND, allow_screen: bool) -> Option<Avatar> {
+    if FindWindowExW(hwnd, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null()).is_null() {
+        return None;
+    }
+    let dpi = GetDpiForWindow(hwnd) as i32;
+    for left in [85, 68] {
+        let (x, y, side) = qq_topbar_bounds(dpi, left);
+        let mut pos = POINT { x, y };
+        if ClientToScreen(hwnd, &mut pos) == 0 {
+            return None;
+        }
+        let br = windows::Win32::Foundation::RECT {
+            left: pos.x, top: pos.y, right: pos.x + side, bottom: pos.y + side,
+        };
+        if let Some(avatar) = capture_avatar_from_rect(hwnd, Kind::Qq, br, allow_screen, true) {
+            return Some(avatar);
+        }
+    }
+    None
+}
+
 // 仅在内存中采集左上角头像按钮小矩形。
 unsafe fn capture_avatar_from_rect(
     hwnd: HWND,
     kind: Kind,
     br: windows::Win32::Foundation::RECT,
     allow_screen: bool,
+    qq_topbar: bool,
 ) -> Option<Avatar> {
     use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
     let sw = br.right - br.left;
@@ -3835,6 +3925,12 @@ unsafe fn capture_avatar_from_rect(
                 belongs(x, br.top) && belongs(x, br.bottom - 1)
             })
     };
+    let extract = |pixels: &[u8], w: usize, h: usize, x: usize, y: usize| {
+        if qq_topbar && !qq_topbar_shape(pixels, w, x, y, sw as usize) {
+            return None;
+        }
+        extract_avatar(pixels, w, h, x, y, sw as usize, sh as usize, kind)
+    };
     // 优先取已确认归属的可见帧，避免合成窗口的 PrintWindow 返回旧内容。
     if allow_screen && exposed() {
         let screen = GetDC(null_mut());
@@ -3844,7 +3940,7 @@ unsafe fn capture_avatar_from_rect(
                     && GdiFlush() != 0 && exposed();
                 let result = if ok {
                     let pixels = std::slice::from_raw_parts(bits, (sw * sh * 4) as usize);
-                    extract_avatar(pixels, sw as usize, sh as usize, 0, 0, sw as usize, sh as usize, kind)
+                    extract(pixels, sw as usize, sh as usize, 0, 0)
                 } else {
                     None
                 };
@@ -3862,7 +3958,7 @@ unsafe fn capture_avatar_from_rect(
     // 飞书系（润工作 / 飞书 / Lark）绝不回退 PrintWindow：屏幕可见且未被遮挡时上面已用 BitBlt 取图，
     // 停靠到屏外、托盘隐藏或被遮挡时直接放弃本次像素头像采集（保留已有头像，切回前台后再补采），
     // 避免向运行中的 Chromium 客户端同步索要重绘帧造成卡顿。
-    if kind == Kind::Feishu {
+    if kind == Kind::Feishu || (qq_topbar && allow_screen && !exposed()) {
         return None;
     }
     if !stable() || rb.x > cr.right || rb.y > cr.bottom {
@@ -3910,9 +4006,9 @@ unsafe fn capture_avatar_from_rect(
                 false
             };
             if printed && valid() {
-                extract_avatar(
+                extract(
                     std::slice::from_raw_parts(bits, len), right as usize, bottom as usize,
-                    left as usize, top as usize, (right - left) as usize, (bottom - top) as usize, kind,
+                    left as usize, top as usize,
                 )
             } else {
                 None
@@ -4617,7 +4713,7 @@ unsafe fn probe_feishu_account(
         }
     }
     let avatar = feishu_avatar_rect(hwnd)
-        .and_then(|br| capture_avatar_from_rect(hwnd, Kind::Feishu, br, allow_screen));
+        .and_then(|br| capture_avatar_from_rect(hwnd, Kind::Feishu, br, allow_screen, false));
     if account.is_none() && avatar.is_none() {
         return Err(failure.unwrap_or(ACCOUNT_FAIL_FEISHU_PROFILE));
     }
@@ -4734,7 +4830,7 @@ unsafe fn probe_account(
             .or_else(|| target.CurrentBoundingRectangle().ok()),
         _ => target.CurrentBoundingRectangle().ok(),
     };
-    let avatar = avatar_rect.and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen));
+    let avatar = avatar_rect.and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen, false));
     if avatar.is_some() && kind == Kind::WeChat
         && (target.CurrentBoundingRectangle().ok() != avatar_rect
             || target
@@ -5552,7 +5648,7 @@ unsafe fn qq_contact_item_unread(
         } else if class_has_token(&cls, "q-badge__red") || class_has_token(&cls, "red-dot") {
             has_red = true;
         }
-        if class_has_token(&cls, "no-disturb-icon") || name.trim() == "免打扰" {
+        if qq_muted_marker(&cls, &name) {
             has_no_disturb = true;
         }
         if parse_unread_label(&name) {
@@ -5907,14 +6003,30 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                         send(fail(ACCOUNT_FAIL_WINDOW));
                         continue;
                     }
-                    match probe_account(
+                    let mut outcome = probe_account(
                         uia.as_ref(),
                         hwnd_ptr,
                         pid,
                         kind,
                         avatar_at.is_some(),
                         allow_screen,
-                    ) {
+                    );
+                    // QQ 的账号识别与取头像相互独立。没有 UIA 节点也能显示头像，
+                    // 但像素不能作为账号键，保留识别失败原因和已有的账号信息。
+                    if kind == Kind::Qq && avatar_at.is_some()
+                        && !outcome.as_ref().is_ok_and(|r| r.avatar.is_some())
+                        && GetWindowThreadProcessId(hwnd_ptr, &mut cur_pid) != 0 && cur_pid == pid
+                    {
+                        if let Some(avatar) = qq_topbar_avatar(hwnd_ptr, allow_screen) {
+                            let mut data = outcome.unwrap_or_else(|reason| ProbeOutcome {
+                                account: None, account_aliases: Vec::new(),
+                                avatar: None, failure: Some(reason),
+                            });
+                            data.avatar = Some(avatar);
+                            outcome = Ok(data);
+                        }
+                    }
+                    match outcome {
                         Ok(outcome) => {
                             let failure = if want_account && outcome.account.is_none() {
                                 Some(outcome.failure.unwrap_or(ACCOUNT_FAIL_EMPTY))
@@ -6147,6 +6259,8 @@ fn avatar_circle_extraction_fills_wechat_and_excludes_qq_status() {
             }
         }
     }
+    assert!(qq_topbar_shape(&qq24, w24, 68, 8, 24));
+    assert!(!qq_topbar_shape(&qq24, w24, 60, 8, 24));
     let avatar = extract_avatar(&qq24, w24, h24, 68, 8, 24, 24, Kind::Qq)
         .expect("qq 24x24 avatar should extract");
     let qq24_out = avatar.circle(40);
@@ -6162,7 +6276,39 @@ fn avatar_circle_extraction_fills_wechat_and_excludes_qq_status() {
 }
 
 #[test]
+fn qq_topbar_requires_avatar_and_status_at_the_same_scale() {
+    assert_eq!(qq_topbar_bounds(120, 85), (106, 10, 30));
+    for dpi in [96, 120, 144, 192] {
+        let (_, _, side) = qq_topbar_bounds(dpi, 85);
+        let s = side as usize;
+        let mut frame = vec![248u8; s * s * 4];
+        assert!(!qq_topbar_shape(&frame, s, 0, 0, s));
+        let dot = s * 20 / 24;
+        for y in dot - s / 10..=dot + s / 10 {
+            for x in dot - s / 10..=dot + s / 10 {
+                frame[(y * s + x) * 4] = 60;
+            }
+        }
+        assert!(!qq_topbar_shape(&frame, s, 0, 0, s));
+        for y in s / 4..s * 3 / 4 {
+            for x in s / 3..s / 2 {
+                frame[(y * s + x) * 4 + 1] = 112;
+            }
+        }
+        assert!(qq_topbar_shape(&frame, s, 0, 0, s));
+        frame[(dot * s + dot) * 4] = 248;
+        assert!(!qq_topbar_shape(&frame, s, 0, 0, s));
+    }
+}
+
+#[test]
 fn unread_session_filtering_rules() {
+    for label in ["免打扰", " 消息免打扰 ", "Muted", "Do Not Disturb"] {
+        assert!(!qq_item_is_normal_unread(true, false, true, qq_muted_marker("", label)));
+    }
+    assert!(qq_muted_marker("toolbar no-disturb-icon", ""));
+    assert!(!qq_muted_marker("", "取消消息免打扰"));
+    assert!(!qq_muted_marker("", "如何设置免打扰"));
     assert!(parse_unread_label("1条未读"));
     assert!(parse_unread_label("99+条未读"));
     assert!(parse_unread_label("2条新消息"));
