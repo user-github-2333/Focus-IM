@@ -1032,8 +1032,8 @@ impl App {
         let reattach = self.reattach_targets();
         self.save_window_rect();
         self.settings.remember(&self.clients);
-        let result = if let Err(e) = self.settings.save() {
-            Err(format!("配置保存失败，已取消更新：{e}"))
+        let result = if let Err(e) = self.settings.save_for_update() {
+            Err(format!("保存配置或创建升级备份失败，已取消更新：{e}"))
         } else if !self.release() {
             self.restore_after_failed_relaunch(&reattach);
             Err("有已嵌入窗口未能恢复，已取消原地更新。".to_owned())
@@ -2452,12 +2452,8 @@ impl App {
                 continue;
             };
             let c = &mut self.clients[i];
-            if c.account.is_some() && res.account.is_some() && c.account != res.account {
-                // 同一窗口重新登录时，旧账号的图不能留给新账号。
-                ui_changed |= c.account_avatar.take().is_some();
-                c.avatar_rechecks_left = 0;
-                c.avatar_probe_at = None;
-            }
+            let switched = reset_changed_identity(c, res.account.as_deref(), &res.account_aliases);
+            ui_changed |= switched;
             match res.avatar {
                 Some(avatar) => {
                     ui_changed |= apply_avatar_update(c, avatar, now);
@@ -2486,7 +2482,13 @@ impl App {
                         ui_changed = true;
                     }
                     if self.clients[i].note.is_empty() {
-                        if let Some(note) = self.settings.note_for(&self.clients[i]) {
+                        // 同一进程重登其他账号时不能再按窗口临时键取回上一个账号的备注。
+                        let note = if switched {
+                            self.settings.account_note(&self.clients[i])
+                        } else {
+                            self.settings.note_for(&self.clients[i])
+                        };
+                        if let Some(note) = note {
                             self.clients[i].note = note;
                             ui_changed = true;
                         }
@@ -3102,9 +3104,13 @@ impl App {
             }
         }
         // 明确的原生还原事件可能紧跟最小化和离屏停靠发生。
-        // 只接纳主窗自身、宿主可见且已最小化的还原，后台焦点变化不能唤醒托盘。
+        // 停靠中的微信、QQ 也可从原生托盘发出明确的主窗还原事件。
+        // 子窗口、被动焦点和后台重绘不能借此唤醒已收起的宿主。
         let native_restore = event == EVENT_SYSTEM_MINIMIZEEND && self.clients[i].hwnd == hwnd
-            && IsIconic(self.host) != 0 && IsWindowVisible(self.host) != 0;
+            && ((IsIconic(self.host) != 0 && IsWindowVisible(self.host) != 0)
+                || (IsWindowVisible(self.host) == 0
+                    && matches!(self.clients[i].kind, Kind::WeChat | Kind::Qq)
+                    && !self.clients[i].hidden_by_close()));
         // 宿主代为最小化时会异步恢复子窗，它产生的 MINIMIZEEND 不能反向唤醒宿主。
         if self_triggered {
             return;
@@ -4690,20 +4696,7 @@ impl App {
                 self.save_window_rect();
                 self.layout_inner(false);
             }
-            RESIZE => {
-                self.layout_inner(false);
-            }
-            WM_DPICHANGED => {
-                let r = *(lp as *const RECT);
-                SetWindowPos(
-                    w,
-                    null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
+            RESIZE if wp == WM_DPICHANGED as usize => {
                 RENDER.with(|cell| {
                     if let Ok(mut s) = cell.try_borrow_mut() {
                         if let Some(r) = s.as_mut() {
@@ -4713,6 +4706,9 @@ impl App {
                 });
                 self.layout_inner(false);
                 self.taskbar_badge.reapply(w, self.total_unread());
+            }
+            RESIZE => {
+                self.layout_inner(false);
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
             WM_CLOSE | CLIENT_SELF_HIDE => {
@@ -5875,6 +5871,20 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
         client::cancel_focus_unread();
     }
     match m {
+        WM_DPICHANGED if lp != 0 => {
+            // 拖动嵌入窗口时 SetWindowPos 可同步重入，此时 App 仍被借用。
+            // 建议矩形只在消息处理期间有效，先应用矩形，再异步重排并刷新任务栏。
+            let r = *(lp as *const RECT);
+            if r.right > r.left && r.bottom > r.top {
+                SetWindowPos(
+                    w, null_mut(), r.left, r.top,
+                    r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top),
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            PostMessageW(w, RESIZE, WM_DPICHANGED as usize, 0);
+            return 0;
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             return 0;
@@ -6162,6 +6172,28 @@ unsafe extern "system" fn client_win_event(
     });
 }
 
+fn saved_bounds_on_monitor(saved: RECT, info: &MONITORINFO, min_w: i32, min_h: i32) -> (i32, i32, i32, i32) {
+    // WINDOWPLACEMENT 使用工作区坐标，CreateWindowExW / SetWindowPos 使用屏幕坐标。
+    let work = info.rcWork;
+    let width = saved.right.saturating_sub(saved.left).max(min_w).min((work.right - work.left).max(1));
+    let height = saved.bottom.saturating_sub(saved.top).max(min_h).min((work.bottom - work.top).max(1));
+    let x = saved.left.saturating_add(work.left - info.rcMonitor.left);
+    let y = saved.top.saturating_add(work.top - info.rcMonitor.top);
+    (x.clamp(work.left, work.right - width), y.clamp(work.top, work.bottom - height), width, height)
+}
+
+#[test]
+fn saved_bounds_respect_secondary_work_area() {
+    let info = MONITORINFO {
+        rcMonitor: RECT { left: -1600, top: -200, right: 0, bottom: 700 },
+        rcWork: RECT { left: -1600, top: -160, right: 0, bottom: 700 },
+        ..Default::default()
+    };
+    let saved = RECT { left: -1500, top: -100, right: -500, bottom: 550 };
+    assert_eq!(saved_bounds_on_monitor(saved, &info, 800, 500), (-1500, -60, 1000, 650));
+    assert_eq!(saved_bounds_on_monitor(saved, &info, 1800, 1200), (-1600, -160, 1600, 860));
+}
+
 unsafe fn initial_bounds(settings: &Settings, dpi: i32) -> (i32, i32, i32, i32) {
     let min_w = ui::scale(ui::min_host_width(settings.collapsed), dpi);
     let min_h = ui::scale(ui::MIN_HOST_H, dpi);
@@ -6178,14 +6210,7 @@ unsafe fn initial_bounds(settings: &Settings, dpi: i32) -> (i32, i32, i32, i32) 
             ..Default::default()
         };
         if GetMonitorInfoW(mon, &mut info) != 0 {
-            let work = info.rcWork;
-            let max_w = (work.right - work.left).max(min_w);
-            let max_h = (work.bottom - work.top).max(min_h);
-            let width = (r - l).clamp(min_w, max_w);
-            let height = (b - t).clamp(min_h, max_h);
-            let x = l.clamp(work.left, (work.right - width).max(work.left));
-            let y = t.clamp(work.top, (work.bottom - height).max(work.top));
-            return (x, y, width, height);
+            return saved_bounds_on_monitor(saved, &info, min_w, min_h);
         }
     }
     let mut area = RECT::default();
@@ -6258,11 +6283,12 @@ unsafe fn run() {
         alert(null_mut(), "Direct2D 初始化失败。");
         return;
     };
-    let mut settings = match Settings::load() {
-        desktop::LoadOutcome::Loaded(settings) => settings,
+    let backup = desktop::StartupBackup::pending();
+    let (mut settings, backup) = match Settings::load() {
+        desktop::LoadOutcome::Loaded(settings) => (settings, backup),
         desktop::LoadOutcome::Notice(settings, notice) => {
             alert(null_mut(), &notice);
-            settings
+            (settings, None)
         }
     };
     // 设置里指定了“下次重启生效”的新位置：在接入任何窗口之前完成移动，由新位置的程序接管。
@@ -6282,7 +6308,7 @@ unsafe fn run() {
         ..Default::default()
     };
     RegisterClassW(&wc);
-    let dpi = GetDpiForSystem() as i32;
+    let dpi = if settings.window.is_some() { 96 } else { GetDpiForSystem() as i32 };
     let (x, y, width, height) = initial_bounds(&settings, dpi);
     let previous = SetThreadDpiHostingBehavior(DPI_HOSTING_BEHAVIOR_MIXED);
     let host = CreateWindowExW(
@@ -6308,15 +6334,13 @@ unsafe fn run() {
     }
     // 仅禁用无文本输入的宿主自身的 IME，保留弹窗、输入框和外部客户端各自的输入上下文。
     ImmAssociateContextEx(host, null_mut(), 0);
-    // 立即触发布局与非客户区框架重算，使无标题栏 WM_NCCALCSIZE 生效。
+    // 窗口创建后才有目标屏幕的实际缩放，重新校验保存的尺寸并触发无标题栏框架重算。
+    let (x, y, width, height) = initial_bounds(&settings, GetDpiForWindow(host).max(96) as i32);
     SetWindowPos(
         host,
         null_mut(),
-        0,
-        0,
-        0,
-        0,
-        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        x, y, width, height,
+        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
     );
     canvas.enable_dcomp_for_host(host);
     if let (Some(moved), Ok(exe)) = (&startup_args.moved_from, std::env::current_exe()) {
@@ -6387,6 +6411,10 @@ unsafe fn run() {
             });
         }
     }
+    // 正常显示或成功驻留托盘后再清理。早退、配置恢复和初始化失败都保留备份。
+    if let Some(backup) = backup.filter(|_| IsWindow(host) != 0 && (hidden || IsWindowVisible(host) != 0)) {
+        backup.finish();
+    }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         TranslateMessage(&msg);
@@ -6420,6 +6448,22 @@ fn next_free_number(clients: &[Client]) -> usize {
     (1usize..)
         .find(|&n| !clients.iter().any(|c| c.number == n))
         .unwrap()
+}
+
+// 首次识别保留用户刚输入的备注，账号键升级沿用旧标识；只有确认换号才清除临时绑定。
+fn reset_changed_identity(c: &mut Client, next: Option<&str>, aliases: &[String]) -> bool {
+    let (Some(old), Some(new)) = (c.account.as_deref(), next) else { return false };
+    if old == new || aliases.iter().any(|s| s == old) || c.account_aliases.iter().any(|s| s == new) {
+        return false;
+    }
+    c.note.clear();
+    c.tone = None;
+    c.badge_mode = desktop::BadgeMode::Account;
+    c.avatar_path = None;
+    c.account_avatar = None;
+    c.avatar_rechecks_left = 0;
+    c.avatar_probe_at = None;
+    true
 }
 
 fn prepare_avatar_probe(c: &mut Client, now: Instant) -> bool {
@@ -6536,6 +6580,36 @@ fn open_account_target_checks_stable_id_embedded_and_valid() {
 }
 
 #[test]
+fn reentrant_dpi_change_applies_the_suggested_rect() {
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let name = w!("FocusWindow.DpiTest");
+        let class = WNDCLASSW {
+            hInstance: module,
+            lpfnWndProc: Some(winproc),
+            lpszClassName: name,
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        let host = CreateWindowExW(
+            WS_EX_NOACTIVATE, name, null(), WS_POPUP,
+            0, 0, 480, 100, null_mut(), null_mut(), module, null(),
+        );
+        assert!(!host.is_null());
+        let suggested = RECT { left: 30, top: 35, right: 1230, bottom: 835 };
+        APP.with(|cell| {
+            let _busy = cell.borrow_mut();
+            SendMessageW(host, WM_DPICHANGED, 144 | (144 << 16), (&suggested as *const RECT) as isize);
+        });
+        let mut actual = RECT::default();
+        assert_ne!(GetWindowRect(host, &mut actual), 0);
+        assert_eq!((actual.left, actual.top, actual.right, actual.bottom), (30, 35, 1230, 835));
+        DestroyWindow(host);
+        UnregisterClassW(name, module);
+    }
+}
+
+#[test]
 fn taskbar_icon_changes_keep_the_host_caption_free() {
     unsafe {
         let module = GetModuleHandleW(null());
@@ -6637,6 +6711,29 @@ fn test_client(number: usize) -> Client {
         needs_elevation: false,
         embedded: None,
     }
+}
+
+#[test]
+fn account_switch_drops_old_note_and_avatar_but_preserves_aliases() {
+    let mut c = test_client(1);
+    c.note = "旧备注".into();
+    c.tone = Some(3);
+    c.badge_mode = desktop::BadgeMode::Local;
+    c.avatar_path = Some("old.png".into());
+    let old = "wechat:account:old";
+    let new = "wechat:account:new";
+    assert!(!reset_changed_identity(&mut c, Some(old), &[]));
+    c.account = Some(old.into());
+    assert!(!reset_changed_identity(&mut c, Some(old), &[]));
+    assert!(!reset_changed_identity(&mut c, Some(new), &[old.into()]));
+    assert_eq!(c.note, "旧备注");
+    assert!(reset_changed_identity(&mut c, Some(new), &[]));
+    assert!(c.note.is_empty() && c.avatar_path.is_none() && c.tone.is_none());
+    assert_eq!(c.badge_mode, desktop::BadgeMode::Account);
+    c.account = Some(new.into());
+    let mut settings = Settings::default();
+    settings.notes.insert(new.into(), "新备注".into());
+    assert_eq!(settings.account_note(&c).as_deref(), Some("新备注"));
 }
 
 #[test]
