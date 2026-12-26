@@ -6177,7 +6177,7 @@ unsafe fn run() {
     } else if let Ok(exe) = std::env::current_exe() {
         updater::cleanup_old_exe_with_retry(&exe, 1, Duration::ZERO);
     }
-    // 从旧版原地更新而来时程序仍叫 FocusWindow.exe：自动改名为 focus.exe，并迁移配置与
+    // 由旧文件名（focus.exe / FocusWindow.exe）启动新版时：自动改名为 Focus-IM.exe，并迁移配置与
     // 开机自启项，由新文件带上相同的启动参数重新启动；改名失败则按原文件名继续运行。
     if let Ok(cur_exe) = std::env::current_exe() {
         if desktop::legacy_exe_rename_needed(&cur_exe) {

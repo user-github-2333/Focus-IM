@@ -52,7 +52,7 @@ jobs:
 
       - name: Unit tests (release gate)
         shell: bash
-        run: cargo test --release --locked --bin focus
+        run: cargo test --release --locked --bin focus-im
 
       - name: Compile tests (no run)
         shell: bash
@@ -67,16 +67,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/focus.exe dist/focus.exe
-          # 发布附件只有 focus.exe。v1.3.14 及更早版本的更新器按 FocusWindow.exe 查找附件，需手动下载升级。
-          ls -l dist/focus.exe
-          sha256sum dist/focus.exe
+          cp target/release/focus-im.exe dist/Focus-IM.exe
+          # 发布附件为 Focus-IM.exe（Cargo 产物 target/release/focus-im.exe 按程序名上传）。
+          # v1.3.19 及更早版本的更新器按旧文件名查找附件，需手动下载升级。
+          ls -l dist/Focus-IM.exe
+          sha256sum dist/Focus-IM.exe
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: Focus-IM-windows-x64-v${{ steps.version.outputs.version }}
-          path: dist/focus.exe
+          path: dist/Focus-IM.exe
           if-no-files-found: error
 
       - name: Commit and push release version
@@ -97,7 +98,7 @@ jobs:
           set -euo pipefail
           version="${{ steps.version.outputs.version }}"
           commit="$(git rev-parse HEAD)"
-          sha="$(sha256sum dist/focus.exe | awk '{print $1}')"
+          sha="$(sha256sum dist/Focus-IM.exe | awk '{print $1}')"
           base_desc="Oct1AtJoe/FocusWindow v1.3.0"
           prev_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
           # 发布提交本身只改版本号，不列进更新说明。
@@ -107,8 +108,8 @@ jobs:
             changes="$(git log -15 --no-merges --pretty=format:'- %s' | sed '/^$/d' | grep -Fv -- '- chore(release): v' || true)"
           fi
           [ -n "$changes" ] || changes="- 常规维护与问题修复"
-          notes=$(printf '基于原版 %s（MIT License）构建的 fork 版本，保留原版功能并加入飞书系（润工作 / 飞书 / Lark）与钉钉支持。\n\n当前 fork 已冻结在 v1.3.0 代码基线，不包含原版 v1.3.1 及以后的闭源内容。\n\n## 本次更新\n%s\n\n## 版本信息\n- 基于原版：%s\n- 版本：v%s\n- 提交：%s\n- 对比基线：%s\n- focus.exe SHA-256：`%s`' "$base_desc" "$changes" "$base_desc" "$version" "$commit" "${prev_tag:-<无>}" "$sha")
-          gh release create "v$version" "dist/focus.exe#focus.exe" \
+          notes=$(printf '基于原版 %s（MIT License）构建的 fork 版本，保留原版功能并加入飞书系（润工作 / 飞书 / Lark）与钉钉支持。\n\n当前 fork 已冻结在 v1.3.0 代码基线，不包含原版 v1.3.1 及以后的闭源内容。\n\n## 本次更新\n%s\n\n## 版本信息\n- 基于原版：%s\n- 版本：v%s\n- 提交：%s\n- 对比基线：%s\n- Focus-IM.exe SHA-256：`%s`' "$base_desc" "$changes" "$base_desc" "$version" "$commit" "${prev_tag:-<无>}" "$sha")
+          gh release create "v$version" "dist/Focus-IM.exe#Focus-IM.exe" \
             --repo "${{ github.repository }}" \
             --title "Focus-IM v$version" \
             --notes "$notes" \

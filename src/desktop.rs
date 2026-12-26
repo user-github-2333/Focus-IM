@@ -363,6 +363,20 @@ fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+// 旧文件名对应的配置文件路径，按时间由近到远。
+fn legacy_config_paths(path: &Path) -> Vec<PathBuf> {
+    LEGACY_EXE_NAMES
+        .iter()
+        .flat_map(|legacy| {
+            let stem = legacy.trim_end_matches(".exe");
+            [
+                path.with_file_name(format!("{stem}.json")),
+                path.with_file_name(format!("{legacy}.json")),
+            ]
+        })
+        .collect()
+}
+
 impl Settings {
     pub fn auto_attach_enabled(&self) -> bool {
         self.auto_attach_authorized != Some(false)
@@ -457,25 +471,29 @@ impl Settings {
 
     pub fn load() -> LoadOutcome {
         match file() {
-            Ok(path) => {
-                // 程序已改名为 focus.exe 而旧配置还在：沿用旧配置，之后的保存写入 focus.json。
-                if !path.exists() {
-                    for legacy in [
-                        path.with_file_name(LEGACY_EXE_NAME).with_extension("json"),
-                        path.with_file_name(format!("{LEGACY_EXE_NAME}.json")),
-                    ] {
-                        if legacy.is_file() {
-                            return Self::load_from(&legacy);
-                        }
-                    }
-                }
-                Self::load_from(&path)
-            }
+            Ok(path) => Self::load_at(&path),
             Err(err) => LoadOutcome::Notice(
                 Self::default(),
                 format!("无法确定配置文件位置：{err}"),
             ),
         }
+    }
+
+    // 当前文件名下没有配置、而旧文件名（focus.exe / FocusWindow.exe）的配置还在时：
+    // 沿用旧配置并立即写入当前文件名；写入失败则本次照常使用，下次保存再写。
+    pub fn load_at(path: &Path) -> LoadOutcome {
+        if !path.exists() {
+            if let Some(legacy) = legacy_config_paths(path).into_iter().find(|p| p.is_file()) {
+                return match Self::load_from(&legacy) {
+                    LoadOutcome::Loaded(settings) => {
+                        let _ = settings.save_to(path);
+                        LoadOutcome::Loaded(settings)
+                    }
+                    other => other,
+                };
+            }
+        }
+        Self::load_from(path)
     }
 
     // 写入前把上一版内容留作 .bak；先完整落盘再替换，避免断电后留下半截文件。
@@ -663,23 +681,30 @@ const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 #[cfg(test)]
 const RUN: *const u16 = w!("Software\\FocusWindow.TestStartup");
 const APP: *const u16 = w!("Focus-IM");
-// 旧版（<= v1.3.14）使用的程序名、启动项值名与配置文件名；仅用于自动迁移。
+// 旧版（<= v1.3.14）使用的启动项值名；仅用于自动迁移。
 const LEGACY_APP: *const u16 = w!("FocusWindow");
-pub const APP_EXE_NAME: &str = "focus.exe";
-pub const LEGACY_EXE_NAME: &str = "FocusWindow.exe";
+// 旧版使用过的程序文件名：v1.3.15–v1.3.19 叫 focus.exe，v1.3.14 及更早叫 FocusWindow.exe。
+// 由这些文件名启动新版时会自动改名为 Focus-IM.exe，并沿用同名的旧配置。
+pub const LEGACY_EXE_NAMES: [&str; 2] = ["focus.exe", "FocusWindow.exe"];
+pub use updater::APP_EXE_NAME;
 
-// 由旧版程序名启动新版时自动改名为 focus.exe。
+pub fn same_exe_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+// 由旧版程序文件名启动新版时需要自动改名为 Focus-IM.exe。
 pub fn legacy_exe_rename_needed(cur_exe: &Path) -> bool {
     cur_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case(LEGACY_EXE_NAME))
+        .is_some_and(|n| LEGACY_EXE_NAMES.iter().any(|l| same_exe_name(n, l)))
+}
+
+fn startup_command_for(exe: &Path) -> String {
+    format!("\"{}\" --startup", exe.display())
 }
 fn startup_command() -> io::Result<String> {
-    Ok(format!(
-        "\"{}\" --startup",
-        std::env::current_exe()?.display()
-    ))
+    Ok(startup_command_for(&std::env::current_exe()?))
 }
 // 从注册表启动命令中提取可执行文件路径（兼容带引号与不带引号的写法）。
 fn startup_command_path(command: &str) -> Option<&str> {
@@ -763,9 +788,10 @@ fn startup_round_trip() {
 
         // 旧版启动项（值名 FocusWindow）指向旧程序：改名/移动后迁移到新值名并指向新程序。
         // 同一个测试键被多个测试共用，迁移断言放在这里串行执行。
+        let current = Path::new(r"C:\Apps\Focus-IM.exe");
         assert!(!retarget_autostart(
             Path::new(r"C:\Apps\FocusWindow.exe"),
-            Path::new(r"C:\Apps\focus.exe")
+            current
         ));
         let legacy_command = wide("\"C:\\Apps\\FocusWindow.exe\" --startup");
         assert_eq!(
@@ -779,22 +805,69 @@ fn startup_round_trip() {
             ),
             0
         );
-        assert!(retarget_autostart(
-            Path::new(r"C:\Apps\FocusWindow.exe"),
-            Path::new(r"C:\Apps\focus.exe")
-        ));
+        assert!(retarget_autostart(Path::new(r"C:\Apps\FocusWindow.exe"), current));
         assert!(string_value(HKEY_CURRENT_USER, RUN, LEGACY_APP).is_none());
         assert!(string_value(HKEY_CURRENT_USER, RUN, APP)
             .unwrap()
-            .starts_with("\"C:\\Apps\\focus.exe\" --startup"));
+            .starts_with("\"C:\\Apps\\Focus-IM.exe\" --startup"));
         // 启动项指向的程序与给定旧路径不一致（确为另一副本）时不动。
         assert!(!retarget_autostart(
             Path::new(r"D:\Other\FocusWindow.exe"),
-            Path::new(r"D:\Other\focus.exe")
+            Path::new(r"D:\Other\Focus-IM.exe")
         ));
         assert!(string_value(HKEY_CURRENT_USER, RUN, APP)
             .unwrap()
-            .starts_with("\"C:\\Apps\\focus.exe\" --startup"));
+            .starts_with("\"C:\\Apps\\Focus-IM.exe\" --startup"));
+
+        // v1.3.19 及更早版本叫 focus.exe：同目录旧文件名的启动项改为当前文件，旧文件已删除也一样。
+        let set_app = |text: &str| {
+            let data = wide(text);
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                APP,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        for legacy in LEGACY_EXE_NAMES {
+            assert_eq!(set_app(&format!("\"C:\\Apps\\{legacy}\" --startup")), 0);
+            assert!(migrate_autostart_for(current), "{legacy}");
+            assert_eq!(
+                string_value(HKEY_CURRENT_USER, RUN, APP).unwrap(),
+                "\"C:\\Apps\\Focus-IM.exe\" --startup"
+            );
+        }
+        // 已经指向当前文件时不重复写注册表。
+        assert!(!migrate_autostart_for(current));
+        // 指向别处的同名程序（确为另一副本）时不动。
+        assert_eq!(set_app("\"D:\\Other\\focus.exe\" --startup"), 0);
+        assert!(!migrate_autostart_for(current));
+        assert_eq!(
+            string_value(HKEY_CURRENT_USER, RUN, APP).unwrap(),
+            "\"D:\\Other\\focus.exe\" --startup"
+        );
+        // 旧值名 FocusWindow 指向同目录旧文件、且没有 Focus-IM 值时：迁移值名并指向当前文件。
+        assert_eq!(RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, APP), 0);
+        let legacy_only = wide("\"C:\\Apps\\focus.exe\" --startup");
+        assert_eq!(
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                LEGACY_APP,
+                REG_SZ,
+                legacy_only.as_ptr().cast(),
+                (legacy_only.len() * 2) as u32
+            ),
+            0
+        );
+        assert!(migrate_autostart_for(current));
+        assert!(string_value(HKEY_CURRENT_USER, RUN, LEGACY_APP).is_none());
+        assert_eq!(
+            string_value(HKEY_CURRENT_USER, RUN, APP).unwrap(),
+            "\"C:\\Apps\\Focus-IM.exe\" --startup"
+        );
         assert_eq!(RegDeleteKeyW(HKEY_CURRENT_USER, RUN), 0);
     }
 }
@@ -1723,7 +1796,7 @@ pub fn stage_move_to(dir: &Path, cur_exe: &Path) -> io::Result<PathBuf> {
     stage_move_as(dir, cur_exe, None)
 }
 
-// 同上，但可以指定新的程序文件名（旧版 FocusWindow.exe 启动新版时自动改名为 focus.exe）。
+// 同上，但可以指定新的程序文件名（由旧文件名启动新版时自动改名为 Focus-IM.exe）。
 pub fn stage_move_as(dir: &Path, cur_exe: &Path, new_name: Option<&std::ffi::OsStr>) -> io::Result<PathBuf> {
     let name = new_name
         .map(std::ffi::OsString::from)
@@ -1862,7 +1935,7 @@ pub unsafe fn retarget_autostart(old_exe: &Path, new_exe: &Path) -> bool {
     if !points_to(current.clone()) && (!legacy_points || current.is_some()) {
         return false;
     }
-    if write_startup_command(&format!("\"{}\" --startup", new_exe.display())) != 0 {
+    if write_startup_command(&startup_command_for(new_exe)) != 0 {
         return false;
     }
     if legacy_points {
@@ -1871,15 +1944,36 @@ pub unsafe fn retarget_autostart(old_exe: &Path, new_exe: &Path) -> bool {
     true
 }
 
-// 程序已改名为 focus.exe，但开机自启项仍是旧值名时顺手迁移。
+// 开机自启仍指向旧文件名（focus.exe / FocusWindow.exe，无论旧文件是否还在）
+// 或旧值名（FocusWindow）时改为当前文件；其它情况不动启动项。
 pub unsafe fn migrate_legacy_autostart() -> bool {
     let Ok(cur_exe) = std::env::current_exe() else {
         return false;
     };
-    if string_value(HKEY_CURRENT_USER, RUN, APP).is_some() {
+    migrate_autostart_for(&cur_exe)
+}
+
+pub unsafe fn migrate_autostart_for(cur_exe: &Path) -> bool {
+    let Some(dir) = cur_exe.parent() else {
+        return false;
+    };
+    // 已经指向当前文件：不重复写注册表。
+    if string_value(HKEY_CURRENT_USER, RUN, APP).as_deref()
+        == Some(startup_command_for(cur_exe).as_str())
+    {
         return false;
     }
-    retarget_autostart(&cur_exe, &cur_exe)
+    // 旧值名 FocusWindow 仍指向当前文件：迁移到值名 Focus-IM。
+    if retarget_autostart(cur_exe, cur_exe) {
+        return true;
+    }
+    // 同目录下旧文件名的启动项：改为当前文件。
+    for legacy in LEGACY_EXE_NAMES {
+        if retarget_autostart(&dir.join(legacy), cur_exe) {
+            return true;
+        }
+    }
+    false
 }
 
 pub enum DeferredMove {
@@ -2372,14 +2466,14 @@ fn glass_host_enable_and_fallback_contracts() {
 #[test]
 fn startup_command_path_parsing_contract() {
     assert_eq!(
-        startup_command_path("\"C:\\Apps\\focus.exe\" --startup"),
-        Some("C:\\Apps\\focus.exe")
+        startup_command_path("\"C:\\Apps\\Focus-IM.exe\" --startup"),
+        Some("C:\\Apps\\Focus-IM.exe")
     );
-    assert_eq!(startup_command_path("focus.exe --startup"), Some("focus.exe"));
+    assert_eq!(startup_command_path("Focus-IM.exe --startup"), Some("Focus-IM.exe"));
     assert_eq!(startup_command_path(""), None);
     assert_eq!(startup_command_path("\"C:\\unterminated"), None);
     assert!(!startup_command_target_exists(
-        "\"C:\\definitely-missing-focus-window\\focus.exe\" --startup"
+        "\"C:\\definitely-missing-focus-window\\Focus-IM.exe\" --startup"
     ));
     assert!(startup_command_target_exists(&format!(
         "\"{}\" --startup",
@@ -2424,7 +2518,7 @@ fn scenario_normalization_and_defaults_contract() {
 
 #[test]
 fn settings_scenarios_backward_compatible_and_round_trip() {
-    // 旧版 focus.json 没有 scenarios 字段：容器级 serde(default) 应补入默认场景。
+    // 旧版配置没有 scenarios 字段：容器级 serde(default) 应补入默认场景。
     let legacy = r#"{"theme":1,"collapsed":true,"window":null,"maximized":false,"order":[],"notes":{},"profiles":{}}"#;
     let parsed: Settings = serde_json::from_str(legacy).expect("legacy settings");
     assert_eq!(parsed.theme, 1);
@@ -2459,7 +2553,7 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
     let dir = std::env::temp_dir().join(format!("focuswindow-cfg-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("focus.json");
+    let path = dir.join("Focus-IM.json");
     let names = || -> Vec<String> {
         fs::read_dir(&dir)
             .unwrap()
@@ -2475,7 +2569,7 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
     second.theme = 9;
     second.save_to(&path).unwrap();
     // 内容有变化的保存会把上一版留作 .bak。
-    let bak = Settings::decode(&fs::read(dir.join("focus.json.bak")).unwrap()).unwrap();
+    let bak = Settings::decode(&fs::read(dir.join("Focus-IM.json.bak")).unwrap()).unwrap();
     assert_eq!(bak.theme, 7);
     assert!(matches!(
         Settings::load_from(&path),
@@ -2494,16 +2588,16 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
         Settings::load_from(&path),
         LoadOutcome::Loaded(ref s) if s.theme == 7 && s.pending_move.is_none()
     ));
-    let saved = fs::read(dir.join("focus.json.bak")).unwrap();
+    let saved = fs::read(dir.join("Focus-IM.json.bak")).unwrap();
     assert_eq!(Settings::decode(&saved).unwrap().theme, 7);
     fs::write(&path, b"invalid").unwrap();
     assert_eq!(second.save_to(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(fs::read(&path).unwrap(), b"invalid");
-    assert_eq!(fs::read(dir.join("focus.json.bak")).unwrap(), saved);
+    assert_eq!(fs::read(dir.join("Focus-IM.json.bak")).unwrap(), saved);
     assert_eq!(names().iter().filter(|n| n.contains("corrupt")).count(), 1);
 
     // 没有可用备份时退回默认设置，同样保留损坏文件而不是覆盖它。
-    let _ = fs::remove_file(dir.join("focus.json.bak"));
+    let _ = fs::remove_file(dir.join("Focus-IM.json.bak"));
     fs::write(&path, b"still not json").unwrap();
     let LoadOutcome::Notice(settings, notice) = Settings::load_from(&path) else {
         panic!("expected a notice for corrupt config");
@@ -2513,7 +2607,7 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
     assert_eq!(names().iter().filter(|n| n.contains("corrupt")).count(), 2);
 
     // 首次运行没有配置文件时静默使用默认值，首次保存不产生备份。
-    let fresh = dir.join("fresh").join("focus.json");
+    let fresh = dir.join("fresh").join("Focus-IM.json");
     fs::create_dir_all(fresh.parent().unwrap()).unwrap();
     assert!(matches!(Settings::load_from(&fresh), LoadOutcome::Loaded(_)));
     Settings::default().save_to(&fresh).unwrap();
@@ -2528,12 +2622,12 @@ fn move_target_is_validated_and_program_is_staged_with_config() {
     let (src, dst) = (root.join("src"), root.join("dst"));
     fs::create_dir_all(&src).unwrap();
     fs::create_dir_all(&dst).unwrap();
-    fs::write(src.join("focus.exe"), b"MZ-fake-program").unwrap();
-    fs::write(src.join("focus.json"), b"{}").unwrap();
-    let new_exe = stage_move_to(&dst, &src.join("focus.exe")).unwrap();
-    assert_eq!(new_exe, dst.join("focus.exe"));
+    fs::write(src.join("Focus-IM.exe"), b"MZ-fake-program").unwrap();
+    fs::write(src.join("Focus-IM.json"), b"{}").unwrap();
+    let new_exe = stage_move_to(&dst, &src.join("Focus-IM.exe")).unwrap();
+    assert_eq!(new_exe, dst.join("Focus-IM.exe"));
     assert_eq!(fs::read(&new_exe).unwrap(), b"MZ-fake-program");
-    assert!(dst.join("focus.json").is_file());
+    assert!(dst.join("Focus-IM.json").is_file());
 
     // 当前程序所在目录、不存在的文件夹都会被拒绝；临时目录会被识别出来用于提示。
     let cur_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
@@ -2559,7 +2653,7 @@ fn client_process_whitelist_matches_only_supported_clients() {
         assert!(is_client_process_name(name), "expected client process: {name}");
     }
     for name in [
-        "focus.exe",
+        "Focus-IM.exe",
         "explorer.exe",
         "Weixin.exe.bak",
         "QQProtect.exe",
@@ -2577,13 +2671,13 @@ fn move_refuses_collisions_and_preserves_changed_files() {
     fs::create_dir(&dir).unwrap();
     let dst = dir.join("target");
     fs::create_dir(&dst).unwrap();
-    let old = dir.join("focus.exe");
+    let old = dir.join("Focus-IM.exe");
     let old_json = old.with_extension("json");
     fs::write(&old_json, b"preferences").unwrap();
     assert!(stage_move_to(&dst, &old).is_err());
     assert!(fs::read_dir(&dst).unwrap().next().is_none());
     fs::write(&old, b"program").unwrap();
-    for name in ["focus.exe", "focus.exe.old", "focus.json", "focus.json.bak"] {
+    for name in ["Focus-IM.exe", "Focus-IM.exe.old", "Focus-IM.json", "Focus-IM.json.bak"] {
         let path = dst.join(name);
         fs::write(&path, b"existing").unwrap();
         let err = stage_move_to(&dst, &old).unwrap_err();
@@ -2602,4 +2696,92 @@ fn move_refuses_collisions_and_preserves_changed_files() {
     assert_eq!(fs::read(&old_json).unwrap(), b"changed");
     assert_eq!(fs::read(&old).unwrap(), b"program");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_exe_names_are_renamed_to_current_name() {
+    for legacy in ["focus.exe", "FOCUS.EXE", "FocusWindow.exe", "focuswindow.exe"] {
+        assert!(
+            legacy_exe_rename_needed(&Path::new(r"C:\Apps").join(legacy)),
+            "expected legacy name: {legacy}"
+        );
+    }
+    for current in [APP_EXE_NAME, "focus-im.exe", "FOCUS-IM.EXE", "other.exe"] {
+        assert!(
+            !legacy_exe_rename_needed(&Path::new(r"C:\Apps").join(current)),
+            "unexpected legacy name: {current}"
+        );
+    }
+
+    // 由旧文件名启动新版：同目录复制出 Focus-IM.exe 并带上配置；校验通过后才允许清理旧文件。
+    let dir = std::env::temp_dir().join(format!("focus-rename-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("focus.exe");
+    fs::write(&old, b"program").unwrap();
+    fs::write(old.with_extension("json"), b"preferences").unwrap();
+    let new = stage_move_as(&dir, &old, Some(std::ffi::OsStr::new(APP_EXE_NAME))).unwrap();
+    assert_eq!(new, dir.join(APP_EXE_NAME));
+    assert_eq!(fs::read(&new).unwrap(), b"program");
+    assert_eq!(fs::read(new.with_extension("json")).unwrap(), b"preferences");
+    assert!(verified_move(&old, &new));
+    assert!(!verified_move(&new, &old));
+    // 目标位置已有同名文件时放弃改名，原有文件保持不动。
+    assert_eq!(
+        stage_move_as(&dir, &old, Some(std::ffi::OsStr::new(APP_EXE_NAME)))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&new).unwrap(), b"program");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn settings_adopt_config_from_legacy_exe_names() {
+    let dir = std::env::temp_dir().join(format!("focus-legacy-cfg-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let current = dir.join(APP_EXE_NAME).with_extension("json");
+
+    // 没有任何旧配置：照常使用默认值，不产生文件。
+    assert!(matches!(Settings::load_at(&current), LoadOutcome::Loaded(_)));
+    assert!(!current.exists());
+
+    // v1.3.19 及更早版本的 focus.json：沿用内容并立即写入 Focus-IM.json，旧文件原样保留。
+    let mut old = Settings::default();
+    old.theme = 9;
+    old.save_to(&dir.join("focus.json")).unwrap();
+    let LoadOutcome::Loaded(adopted) = Settings::load_at(&current) else {
+        panic!("expected loaded settings");
+    };
+    assert_eq!(adopted.theme, 9);
+    assert!(current.is_file());
+    assert_eq!(
+        Settings::decode(&fs::read(&current).unwrap()).unwrap().theme,
+        9
+    );
+    assert!(dir.join("focus.json").is_file());
+
+    // 当前配置已存在时不再读取旧文件。
+    let mut newer = Settings::default();
+    newer.theme = 7;
+    newer.save_to(&current).unwrap();
+    let LoadOutcome::Loaded(kept) = Settings::load_at(&current) else {
+        panic!("expected loaded settings");
+    };
+    assert_eq!(kept.theme, 7);
+    fs::remove_dir_all(&dir).unwrap();
+
+    // 更早的 FocusWindow.json 同样沿用。
+    fs::create_dir_all(&dir).unwrap();
+    let mut oldest = Settings::default();
+    oldest.theme = 9;
+    oldest.save_to(&dir.join("FocusWindow.json")).unwrap();
+    let LoadOutcome::Loaded(adopted) = Settings::load_at(&current) else {
+        panic!("expected loaded settings");
+    };
+    assert_eq!(adopted.theme, 9);
+    assert!(current.is_file());
+    fs::remove_dir_all(&dir).unwrap();
 }

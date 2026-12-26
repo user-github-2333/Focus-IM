@@ -2034,14 +2034,14 @@ fn test_desktop(tag: &str, test: impl FnOnce(&Path, &Path, &str)) {
         let dir = PathBuf::from("work").join(&label);
         fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let exe = dir.join("focus.exe");
+        let exe = dir.join("Focus-IM.exe");
         let mock = dir.join("Weixin.exe");
-        fs::copy(env!("CARGO_BIN_EXE_focus"), &exe).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_focus-im"), &exe).unwrap();
         fs::copy(std::env::current_exe().unwrap(), &mock).unwrap();
         test(&exe, &mock, &label);
         fs::remove_file(exe).unwrap();
         fs::remove_file(mock).unwrap();
-        // 程序会留下配置备份等附属文件（focus.json.bak、.bak.tmp 等），逐个清理后再删目录。
+        // 程序会留下配置备份等附属文件（Focus-IM.json.bak、.bak.tmp 等），逐个清理后再删目录。
         for entry in fs::read_dir(&dir).unwrap().flatten() {
             let _ = fs::remove_file(entry.path());
         }
@@ -4872,7 +4872,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         let wx1_start = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
         let wx1_pid = wx1_proc.0.dwProcessId;
 
-        // 1) 模拟旧版 FocusWindow 正在退出，同目录残留 focus.exe.old，验证新版等待旧进程并仅重接 wx1。
+        // 1) 模拟旧版 FocusWindow 正在退出，同目录残留 Focus-IM.exe.old，验证新版等待旧进程并仅重接 wx1。
         let config = exe.with_extension("json");
         let _ = fs::remove_file(&config);
         let old_exe = {
@@ -8913,7 +8913,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
     test_desktop("qq-classic", |exe, mock, label| unsafe {
         let qq = exe.with_file_name("QQ.exe");
         fs::copy(mock, &qq).unwrap();
-        let config = exe.with_file_name("focus.json");
+        let config = exe.with_file_name("Focus-IM.json");
         fs::write(&config, r#"{"theme":205}"#).unwrap();
 
         let qq_proc = spawn(&qq, "--exact mock_qq_classic", label);
@@ -9078,11 +9078,11 @@ fn qq_classic_mode_ignored_and_guides_user() {
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog closed after shrink", || IsWindow(add_dlg) == 0);
 
-        // 确认 focus.json 未被经典模式 QQ 污染
+        // 确认 Focus-IM.json 未被经典模式 QQ 污染
         let saved_txt = fs::read_to_string(&config).unwrap_or_default();
         assert!(
             !saved_txt.contains("qq-"),
-            "focus.json must not store classic QQ: {saved_txt}"
+            "Focus-IM.json must not store classic QQ: {saved_txt}"
         );
 
         send(host, WM_COMMAND, 202, 0);
@@ -9150,8 +9150,8 @@ fn qq_reattach_with_retained_config_triggers_post_attach_repaint() {
     test_desktop("qq-reattach", |exe, mock, label| unsafe {
         let qq = exe.with_file_name("QQ.exe");
         fs::copy(mock, &qq).unwrap();
-        let config = exe.with_file_name("focus.json");
-        // 模拟用户自定义窗口位置/尺寸被保存在 focus.json 中（而非默认居中 1160x770）。
+        let config = exe.with_file_name("Focus-IM.json");
+        // 模拟用户自定义窗口位置/尺寸被保存在 Focus-IM.json 中（而非默认居中 1160x770）。
         fs::write(
             &config,
             r#"{"theme":205,"window":[120,140,1120,790],"auto_attach_authorized":false}"#,
@@ -9260,7 +9260,7 @@ fn qq_switch_to_classic_while_embedded_detaches_then_reattaches() {
     test_desktop("qq-mode-switch", |exe, mock, label| unsafe {
         let qq = exe.with_file_name("QQ.exe");
         fs::copy(mock, &qq).unwrap();
-        let config = exe.with_file_name("focus.json");
+        let config = exe.with_file_name("Focus-IM.json");
         fs::write(&config, r#"{"theme":205,"auto_attach_authorized":false}"#).unwrap();
         let qq_proc = spawn(&qq, "--exact mock_qq_single", label);
         let mut q = null_mut();
@@ -9370,7 +9370,7 @@ fn isolated_desktop_disables_glass_and_switches_wechat_qq_cleanly() {
     test_desktop("mica-glass-fallback", |exe, mock, label| unsafe {
         let qq = exe.with_file_name("QQ.exe");
         fs::copy(mock, &qq).unwrap();
-        let config = exe.with_file_name("focus.json");
+        let config = exe.with_file_name("Focus-IM.json");
         fs::write(&config, r#"{"theme":205,"auto_attach_authorized":false}"#).unwrap();
 
         let wx_proc = spawn(mock, "--exact mock_window", label);
@@ -9440,7 +9440,7 @@ fn isolated_desktop_disables_glass_and_switches_wechat_qq_cleanly() {
 #[test]
 fn wechat_hw_stale_clientonly_badge_uses_composed_and_fast_clears() {
     test_desktop("wx-hw-stale-badge", |exe, mock, label| unsafe {
-        let config = exe.with_file_name("focus.json");
+        let config = exe.with_file_name("Focus-IM.json");
         let _ = fs::remove_file(&config);
         let p_hw = spawn(mock, "--exact mock_window", label);
         let wx_hw = find(&p_hw, w!("Qt51514QWindowIcon"));
