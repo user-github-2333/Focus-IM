@@ -56,6 +56,7 @@ const UPDATE_DELAY_TIMER: usize = 13;
 const UPDATE_PERIOD_TIMER: usize = 14;
 const FAST_BADGE_TIMER: usize = 15;
 const TASKBAR_REFRESH_TIMER: usize = 16;
+const TOAST_RETRY_TIMER: usize = 17;
 const UPDATE_DELAY_MS: u32 = 30_000;
 const UPDATE_PERIOD_MS: u32 = 6 * 60 * 60 * 1000;
 const WECHAT_FAST_BADGE_MS: u32 = 280;
@@ -326,6 +327,7 @@ struct App {
     drag_start: Option<(u64, POINT, usize)>,
     drag_active: Option<(u64, usize)>,
     toast: Option<(String, Instant)>,
+    pending_toast: Option<(String, Instant)>,
     toast_win: ui::ToastWindow,
     hover_card: ui::HoverCard,
     tray_popup: ui::TrayUnreadPopup,
@@ -468,6 +470,7 @@ impl App {
             drag_start: None,
             drag_active: None,
             toast: None,
+            pending_toast: None,
             toast_win: ui::ToastWindow::new(),
             hover_card: ui::HoverCard::new(),
             tray_popup: ui::TrayUnreadPopup::new(),
@@ -1116,6 +1119,8 @@ impl App {
     }
 
     unsafe fn clear_toast(&mut self) {
+        KillTimer(self.host, TOAST_RETRY_TIMER);
+        self.pending_toast = None;
         KillTimer(self.host, TOAST_TIMER);
         self.toast = None;
         self.toast_win.hide();
@@ -1135,14 +1140,27 @@ impl App {
     }
 
     unsafe fn show_toast(&mut self, msg: impl Into<String>) {
-        if IsWindowVisible(self.host) == 0
-            || IsIconic(self.host) != 0
-            || self.has_blocked_hidden_client()
+        self.try_show_toast(msg.into(), Instant::now());
+    }
+
+    unsafe fn try_show_toast(&mut self, text: String, requested: Instant) {
+        KillTimer(self.host, TOAST_RETRY_TIMER);
+        self.pending_toast = None;
+        if IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0
+            || requested.elapsed() >= Duration::from_millis(500)
         {
             self.clear_toast();
             return;
         }
-        let text = msg.into();
+        // 窗口还原后可能正好在采样。短暂冲突时异步重试，仅保留最新请求，
+        // 不阻塞消息循环，也不在长期卡住的子窗口上显示提示。
+        let pause = badge::pause_guard(Duration::ZERO);
+        if !pause.is_drained() {
+            self.clear_toast();
+            self.pending_toast = Some((text, requested));
+            SetTimer(self.host, TOAST_RETRY_TIMER, 40, None);
+            return;
+        }
         self.toast_win.show(self.host, self.dark, &text);
         self.toast = Some((text, Instant::now()));
         self.sync_toast_render();
@@ -4420,6 +4438,12 @@ impl App {
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.sample_fast_badge();
             }
+            WM_TIMER if wp == TOAST_RETRY_TIMER => {
+                KillTimer(w, TOAST_RETRY_TIMER);
+                if let Some((text, requested)) = self.pending_toast.take() {
+                    self.try_show_toast(text, requested);
+                }
+            }
             WM_TIMER if wp == TOAST_TIMER => self.clear_toast(),
             WM_TIMER if wp == ANIM_TIMER => self.tick_anim(),
             WM_TIMER if wp == CLIENT_DRAG_TIMER => self.tick_client_drag(),
@@ -4634,6 +4658,7 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
+                self.clear_toast();
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
                 for c in &self.clients {
