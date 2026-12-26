@@ -542,7 +542,7 @@ pub struct TaskbarBadge {
     logo_retry: Option<Instant>,
     composite: HICON,
     previous: HICON,
-    original: Option<(HICON, HICON)>,
+    original: Option<HICON>,
     native_overlay: bool,
     face: Option<u32>,
     list: Option<windows::Win32::UI::Shell::ITaskbarList3>,
@@ -629,14 +629,13 @@ impl TaskbarBadge {
         let count = unread.min(10);
         if self.face == Some(count) { return; }
         // 仅主窗使用自己的窗口类。缓存初始资源，不能把上次的角标再合成一遍。
-        let (base, small) = *self.original.get_or_insert_with(|| (
-            GetClassLongPtrW(host, GCLP_HICON) as HICON,
-            GetClassLongPtrW(host, GCLP_HICONSM) as HICON,
-        ));
+        let base = *self.original.get_or_insert_with(|| GetClassLongPtrW(host, GCLP_HICON) as HICON);
         let new = taskbar_composite(base, self.logo, badge_label(count).as_deref());
         if !new.is_null() || !self.composite.is_null() {
             let big_icon = if new.is_null() { base } else { new };
-            let small_icon = if new.is_null() { small } else { new };
+            // 主窗以 WNDCLASSW 注册，默认小图标由系统从大图标生成。更换大图标
+            // 会使旧的小图标句柄失效，恢复时传空值让系统重新生成。
+            let small_icon = new;
             // 让按窗口和按类取图标的路径一致。移除最后一个账号时还原类的默认图标。
             SetClassLongPtrW(host, GCLP_HICON, big_icon as isize);
             SetClassLongPtrW(host, GCLP_HICONSM, small_icon as isize);
@@ -1731,7 +1730,7 @@ fn taskbar_window_and_class_icons_refresh_and_restore_together() {
         let host = CreateWindowExW(0, name, null(), WS_POPUP, 0, 0, 8, 8,
             null_mut(), null_mut(), module, null());
         assert!(!host.is_null());
-        let small = GetClassLongPtrW(host, GCLP_HICONSM);
+        let had_default_small = GetClassLongPtrW(host, GCLP_HICONSM) != 0;
         let mut tb = TaskbarBadge::new();
         tb.refresh_client(Some((7, 1)), Instant::now(), |_| create_badge_icon("2", 32));
         tb.sync(host, 0);
@@ -1749,7 +1748,16 @@ fn taskbar_window_and_class_icons_refresh_and_restore_together() {
         tb.set_client(None);
         tb.sync(host, 0);
         assert_eq!(GetClassLongPtrW(host, GCLP_HICON), base as usize);
-        assert_eq!(GetClassLongPtrW(host, GCLP_HICONSM), small);
+        let restored = GetClassLongPtrW(host, GCLP_HICONSM) as HICON;
+        if had_default_small {
+            assert!(!restored.is_null());
+        }
+        if !restored.is_null() {
+            let copy = CopyIcon(restored);
+            assert!(!copy.is_null());
+            DestroyIcon(copy);
+        }
+        assert_eq!(SendMessageW(host, WM_GETICON, ICON_SMALL as usize, 0), 0);
         DestroyWindow(host);
         UnregisterClassW(name, module);
     }
