@@ -363,6 +363,58 @@ fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+// 只认程序写出的完整配置。Settings 兼容缺字段的旧配置，单靠反序列化会把 {} 当作默认配置。
+fn complete_config(data: &[u8]) -> Option<Settings> {
+    let value = serde_json::from_slice::<serde_json::Value>(data).ok()?;
+    let obj = value.as_object()?;
+    if !["theme", "collapsed", "window", "maximized", "order", "notes", "profiles"]
+        .iter().all(|key| obj.contains_key(*key))
+    {
+        return None;
+    }
+    Settings::decode(data).ok()
+}
+
+fn config_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("配置路径不是普通文件"));
+    }
+    fs::read(path)
+}
+
+fn read_backup(path: &Path) -> Option<Settings> {
+    complete_config(&config_bytes(&path.with_extension("json.bak")).ok()?)
+}
+
+// 先记录本次正常启动时已有的备份，等宿主初始化成功后再清理。
+// 不能在加载时就删除，也不能清理启动期间由其他程序替换过的文件。
+pub struct StartupBackup {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl StartupBackup {
+    pub fn pending() -> Option<Self> {
+        Self::at(file().ok()?)
+    }
+
+    fn at(path: PathBuf) -> Option<Self> {
+        let bytes = config_bytes(&path.with_extension("json.bak")).ok()?;
+        complete_config(&bytes)?;
+        complete_config(&config_bytes(&path).ok()?)?;
+        Some(Self { path, bytes })
+    }
+
+    pub fn finish(self) {
+        let bak = self.path.with_extension("json.bak");
+        if config_bytes(&self.path).ok().and_then(|b| complete_config(&b)).is_some()
+            && config_bytes(&bak).is_ok_and(|b| b == self.bytes)
+        {
+            let _ = fs::remove_file(bak);
+        }
+    }
+}
+
 // 旧文件名对应的配置文件路径，按时间由近到远。
 fn legacy_config_paths(path: &Path) -> Vec<PathBuf> {
     LEGACY_EXE_NAMES
@@ -432,8 +484,7 @@ impl Settings {
                 break;
             }
         }
-        let bak = path.with_extension("json.bak");
-        if let Some(mut settings) = fs::read(&bak).ok().and_then(|b| Self::decode(&b).ok()) {
+        if let Some(mut settings) = read_backup(path) {
             // 旧备份中的移动指令可能早已取消，恢复时不能再次执行。
             settings.pending_move = None;
             let status = if kept.is_empty() {
@@ -456,6 +507,12 @@ impl Settings {
     pub fn load_from(path: &Path) -> LoadOutcome {
         match fs::read(path) {
             Ok(bytes) => match Self::decode(&bytes) {
+                Ok(_) if read_backup(path).is_some()
+                    && serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .is_ok_and(|v| v.as_object().is_none_or(|obj| obj.is_empty())) =>
+                {
+                    Self::recover(path, "配置为空")
+                }
                 Ok(settings) => LoadOutcome::Loaded(settings),
                 Err(e) => Self::recover(path, &e.to_string()),
             },
@@ -482,7 +539,15 @@ impl Settings {
     // 当前文件名下没有配置、而旧文件名（focus.exe / FocusWindow.exe）的配置还在时：
     // 沿用旧配置并立即写入当前文件名；写入失败则本次照常使用，下次保存再写。
     pub fn load_at(path: &Path) -> LoadOutcome {
-        if !path.exists() {
+        if matches!(path.try_exists(), Ok(false)) {
+            if let Some(mut settings) = read_backup(path) {
+                settings.pending_move = None;
+                let notice = match settings.save_to(path) {
+                    Ok(()) => "配置文件缺失，已从升级备份恢复。".to_owned(),
+                    Err(e) => format!("配置文件缺失，仅本次使用升级备份，写回失败：{e}"),
+                };
+                return LoadOutcome::Notice(settings, notice);
+            }
             if let Some(legacy) = legacy_config_paths(path).into_iter().find(|p| p.is_file()) {
                 return match Self::load_from(&legacy) {
                     LoadOutcome::Loaded(settings) => {
@@ -496,7 +561,7 @@ impl Settings {
         Self::load_from(path)
     }
 
-    // 写入前把上一版内容留作 .bak；先完整落盘再替换，避免断电后留下半截文件。
+    // 日常保存只做同目录原子替换，不写备份。
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         let data = serde_json::to_vec_pretty(self)?;
         match fs::read(path) {
@@ -504,7 +569,6 @@ impl Settings {
             Ok(old) => {
                 // 读取或保留损坏文件失败时，不允许再用默认值覆盖原文件或可用备份。
                 Self::decode(&old).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                write_synced(&path.with_extension("json.bak"), &old)?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -514,6 +578,29 @@ impl Settings {
 
     pub fn save(&self) -> io::Result<()> {
         self.save_to(&file()?)
+    }
+    // 下载校验已通过，在释放客户端和替换程序前保留最新配置，即便此次设置没有变化。
+    pub fn save_for_update(&self) -> io::Result<()> {
+        self.save_for_update_at(&file()?)
+    }
+
+    fn save_for_update_at(&self, path: &Path) -> io::Result<()> {
+        self.save_to(path)?;
+        let data = config_bytes(path)?;
+        if data != serde_json::to_vec_pretty(self)? {
+            return Err(io::Error::other("配置已被修改，请重新检查更新"));
+        }
+        let bak = path.with_extension("json.bak");
+        match config_bytes(&bak) {
+            Ok(old) if old == data => return Ok(()),
+            Ok(old) if complete_config(&old).is_none() => {
+                return Err(io::Error::other("同名 .bak 并非有效配置，请先移走该文件"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        write_synced(&bak, &data)
     }
     // 把旧版 feishu:account: 键上的备注/标识偏好/排序迁移到品牌账号键（如 rwork:account:）。
     pub fn migrate_account_aliases(&mut self, c: &client::Client) -> bool {
@@ -573,7 +660,7 @@ impl Settings {
                 .find_map(|alias| self.profiles.get(alias).cloned())
         })
     }
-    pub fn note_for(&self, c: &client::Client) -> Option<String> {
+    pub fn account_note(&self, c: &client::Client) -> Option<String> {
         if let Some(account) = &c.account {
             for key in std::iter::once(account).chain(c.account_aliases.iter()) {
                 if let Some(note) = self.notes.get(key) {
@@ -587,6 +674,12 @@ impl Settings {
                     }
                 }
             }
+        }
+        None
+    }
+    pub fn note_for(&self, c: &client::Client) -> Option<String> {
+        if let Some(note) = self.account_note(c) {
+            return Some(note);
         }
         let prefix = format!("{}-", c.key);
         self.order
@@ -2568,7 +2661,11 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
     let mut second = Settings::default();
     second.theme = 9;
     second.save_to(&path).unwrap();
-    // 内容有变化的保存会把上一版留作 .bak。
+    // 日常保存不留副本；升级时即使内容未变也要有最新快照。
+    assert_eq!(names(), ["Focus-IM.json"]);
+    first.save_for_update_at(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), fs::read(path.with_extension("json.bak")).unwrap());
+    second.save_to(&path).unwrap();
     let bak = Settings::decode(&fs::read(dir.join("Focus-IM.json.bak")).unwrap()).unwrap();
     assert_eq!(bak.theme, 7);
     assert!(matches!(
@@ -2613,6 +2710,51 @@ fn corrupt_config_is_preserved_and_recovered_from_backup() {
     Settings::default().save_to(&fresh).unwrap();
     assert!(!fresh.with_extension("json.bak").exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_validated_startup_cleans_a_recognized_update_backup() {
+    let dir = std::env::temp_dir().join(format!("focus-backup-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("Focus-IM.json");
+    let bak = path.with_extension("json.bak");
+    let unrelated = dir.join("other.json.bak");
+    fs::write(&unrelated, b"untouched").unwrap();
+    let mut s = Settings::default();
+    s.theme = 205;
+    s.save_to(&path).unwrap();
+    assert!(!bak.exists());
+    s.save_for_update_at(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), fs::read(&bak).unwrap());
+    // 启动中止，尚未完成初始化。
+    drop(StartupBackup::at(path.clone()).unwrap());
+    assert!(bak.exists());
+    // 主配置和备份是不同代的有效设置（旧版升级）。
+    s.theme = 206;
+    s.save_to(&path).unwrap();
+    assert_eq!(read_backup(&path).unwrap().theme, 205);
+    StartupBackup::at(path.clone()).unwrap().finish();
+    assert!(!bak.exists());
+    assert_eq!(complete_config(&fs::read(&path).unwrap()).unwrap().theme, 206);
+
+    s.save_for_update_at(&path).unwrap();
+    let cleanup = StartupBackup::at(path.clone()).unwrap();
+    fs::write(&path, b" { } ").unwrap();
+    cleanup.finish();
+    assert!(StartupBackup::at(path.clone()).is_none());
+    assert!(matches!(Settings::load_at(&path), LoadOutcome::Notice(s, _) if s.theme == 206));
+    assert!(bak.exists());
+    fs::remove_file(&path).unwrap();
+    assert!(StartupBackup::at(path.clone()).is_none());
+    assert!(matches!(Settings::load_at(&path), LoadOutcome::Notice(s, _) if s.theme == 206));
+    let cleanup = StartupBackup::at(path.clone()).unwrap();
+    fs::write(&bak, b"not our backup").unwrap();
+    cleanup.finish();
+    assert!(StartupBackup::at(path.clone()).is_none());
+    assert!(s.save_for_update_at(&path).is_err());
+    assert_eq!(fs::read(&bak).unwrap(), b"not our backup");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
