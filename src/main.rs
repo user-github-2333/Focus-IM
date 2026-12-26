@@ -5904,12 +5904,13 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
         WM_NCACTIVATE if IsIconic(w) == 0 => return 1,
         WM_SETTEXT | WM_SETICON => {
             // DefWindowProc 更新标题或大小图标时会直接把系统标题栏画到无边框客户区，
-            // 绕过 WM_NCPAINT。仅在默认处理期间去掉可见样式，仍让系统保存标题和图标。
+            // 绕过 WM_NCPAINT。仅在默认处理期间去掉标题栏，保留宿主和子窗的可见性。
             let style = GetWindowLongW(w, GWL_STYLE) as u32;
-            if style & WS_VISIBLE != 0 {
-                SetWindowLongW(w, GWL_STYLE, (style & !WS_VISIBLE) as i32);
+            if style & WS_VISIBLE != 0 && style & WS_CAPTION == WS_CAPTION {
+                SetWindowLongW(w, GWL_STYLE, (style & !WS_CAPTION) as i32);
                 let res = DefWindowProcW(w, m, wp, lp);
-                SetWindowLongW(w, GWL_STYLE, style as i32);
+                let current = GetWindowLongW(w, GWL_STYLE) as u32;
+                SetWindowLongW(w, GWL_STYLE, (current | WS_CAPTION) as i32);
                 return res;
             }
             return DefWindowProcW(w, m, wp, lp);
@@ -6568,15 +6569,17 @@ fn taskbar_icon_changes_keep_the_host_caption_free() {
         let other = LoadIconW(null_mut(), IDI_QUESTION);
         assert!(!other.is_null());
         // 直接读测试窗口顶部，单查 WM_GETICON 无法发现系统标题栏覆盖了客户区。
+        assert_eq!(style as u32 & WS_CAPTION, WS_CAPTION);
         for (kind, image) in [(ICON_BIG, other), (ICON_SMALL, icon), (ICON_SMALL, other)] {
             let dc = GetWindowDC(host);
             assert!(!dc.is_null());
             let marker = SetPixel(dc, 240, 12, 0x00E4BE31);
             ReleaseDC(host, dc);
             assert_ne!(marker, u32::MAX);
+            assert_ne!(SetWindowTextW(host, w!("Caption test - unread")), 0);
             SendMessageW(host, WM_SETICON, kind as usize, image as isize);
             assert_eq!(GetWindowLongW(host, GWL_STYLE), style);
-            // 可见样式变化可能让旧 DC 的剪裁区失效。只在 CLR_INVALID 时重取 DC，
+            // 窗口样式变化可能让旧 DC 的剪裁区失效。只在 CLR_INVALID 时重取 DC，
             // 不重绘标记或重发消息，首个可读像素必须保持原色。
             let mut after = u32::MAX;
             for _ in 0..10 {
