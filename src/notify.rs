@@ -545,25 +545,12 @@ unsafe fn taskbar_composite(base: HICON, logo: HICON, label: Option<&str>) -> HI
 // 始终读取主窗口当前的图标。系统要求不超过 128 个字符且不含空格。
 pub const TASKBAR_APP_ID: &str = "Focus-IM.TaskbarButton";
 
-// propkey.h 里 System.AppUserModel.* 的属性键；windows crate 没有导出这组常量。
-const fn app_user_model_key(pid: u32) -> windows::Win32::Foundation::PROPERTYKEY {
+// propkey.h 里 System.AppUserModel.ID 的属性键；windows crate 没有导出这组常量。
+const PKEY_APP_ID: windows::Win32::Foundation::PROPERTYKEY =
     windows::Win32::Foundation::PROPERTYKEY {
         fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
-        pid,
-    }
-}
-const PKEY_APP_ID: windows::Win32::Foundation::PROPERTYKEY = app_user_model_key(5);
-const PKEY_RELAUNCH_COMMAND: windows::Win32::Foundation::PROPERTYKEY = app_user_model_key(2);
-const PKEY_RELAUNCH_ICON: windows::Win32::Foundation::PROPERTYKEY = app_user_model_key(3);
-
-// 用户把按钮固定到任务栏后，系统用这两项重新启动本程序并显示图标。
-pub fn relaunch_command(exe: &Path) -> String {
-    format!("\"{}\"", exe.display())
-}
-
-pub fn relaunch_icon_resource(exe: &Path) -> String {
-    format!("{},0", exe.display())
-}
+        pid: 5,
+    };
 
 unsafe fn set_window_property(
     store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
@@ -616,28 +603,21 @@ unsafe fn window_property(
     Ok(text)
 }
 
-// 设置主窗口的任务栏分组标识，必须在窗口显示之前调用。提供 exe 时一并登记
-// “固定到任务栏”所需的重新启动命令和图标。
-pub unsafe fn set_taskbar_identity(host: HWND, exe: Option<&Path>) -> windows::core::Result<()> {
-    set_taskbar_group(host, TASKBAR_APP_ID, exe)
+// 设置主窗口的任务栏分组标识，必须在窗口显示之前调用。
+// 只设置标识本身：登记“固定到任务栏”用的重新启动图标后，任务栏会改用那张静态图标，
+// 实测会盖掉合成的动态角标，所以不登记。
+pub unsafe fn set_taskbar_identity(host: HWND) -> windows::core::Result<()> {
+    set_taskbar_group(host, TASKBAR_APP_ID)
 }
 
 // 同上，但由调用方指定分组标识（不超过 128 个字符，不含空格）。
-pub unsafe fn set_taskbar_group(
-    host: HWND,
-    app_id: &str,
-    exe: Option<&Path>,
-) -> windows::core::Result<()> {
+pub unsafe fn set_taskbar_group(host: HWND, app_id: &str) -> windows::core::Result<()> {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let store: IPropertyStore =
         SHGetPropertyStoreForWindow(windows::Win32::Foundation::HWND(host))?;
     set_window_property(&store, &PKEY_APP_ID, app_id)?;
-    if let Some(exe) = exe {
-        set_window_property(&store, &PKEY_RELAUNCH_COMMAND, &relaunch_command(exe))?;
-        set_window_property(&store, &PKEY_RELAUNCH_ICON, &relaunch_icon_resource(exe))?;
-    }
     store.Commit()
 }
 
@@ -2137,13 +2117,10 @@ fn qt_tray_rectangle() {
 }
 
 #[test]
-fn taskbar_identity_sets_group_id_and_relaunch_info() {
+fn taskbar_identity_sets_group_id() {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
     assert!(TASKBAR_APP_ID.len() <= 128 && !TASKBAR_APP_ID.contains(' '));
-    let exe = Path::new(r"D:\Apps\Focus-IM.exe");
-    assert_eq!(relaunch_command(exe), "\"D:\\Apps\\Focus-IM.exe\"");
-    assert_eq!(relaunch_icon_resource(exe), "D:\\Apps\\Focus-IM.exe,0");
     unsafe {
         let module = GetModuleHandleW(null_mut());
         let name = w!("FocusWindow.TaskbarIdentityTest");
@@ -2177,14 +2154,11 @@ fn taskbar_identity_sets_group_id_and_relaunch_info() {
             window_property(&store, key).unwrap()
         };
         assert_eq!(read(&PKEY_APP_ID), "");
-        set_taskbar_identity(host, Some(exe)).unwrap();
+        set_taskbar_identity(host).unwrap();
         assert_eq!(read(&PKEY_APP_ID), TASKBAR_APP_ID);
-        assert_eq!(read(&PKEY_RELAUNCH_COMMAND), relaunch_command(exe));
-        assert_eq!(read(&PKEY_RELAUNCH_ICON), relaunch_icon_resource(exe));
-        // 不提供 exe 时只更新分组标识，已有的重新启动信息保持不变。
-        set_taskbar_identity(host, None).unwrap();
-        assert_eq!(read(&PKEY_APP_ID), TASKBAR_APP_ID);
-        assert_eq!(read(&PKEY_RELAUNCH_COMMAND), relaunch_command(exe));
+        // 独立测试窗口使用自己的标识；同一窗口重复设置时以最后一次为准。
+        set_taskbar_group(host, "Focus-IM.Lab.Test").unwrap();
+        assert_eq!(read(&PKEY_APP_ID), "Focus-IM.Lab.Test");
         DestroyWindow(host);
     }
 }
