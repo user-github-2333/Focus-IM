@@ -3958,7 +3958,8 @@ unsafe fn capture_avatar_from_rect(
     // 飞书系（润工作 / 飞书 / Lark）绝不回退 PrintWindow：屏幕可见且未被遮挡时上面已用 BitBlt 取图，
     // 停靠到屏外、托盘隐藏或被遮挡时直接放弃本次像素头像采集（保留已有头像，切回前台后再补采），
     // 避免向运行中的 Chromium 客户端同步索要重绘帧造成卡顿。
-    if kind == Kind::Feishu || (qq_topbar && allow_screen && !exposed()) {
+    // QQ 的几何补采只用当前可见像素或独立停靠容器，切号时不向前台窗口同步索取重绘。
+    if kind == Kind::Feishu || (qq_topbar && allow_screen) {
         return None;
     }
     if !stable() || rb.x > cr.right || rb.y > cr.bottom {
@@ -3981,6 +3982,9 @@ unsafe fn capture_avatar_from_rect(
         !pane.is_null() && ScreenToClient(root, &mut pt) != 0
             && ChildWindowFromPointEx(root, pt, CWP_SKIPINVISIBLE) == pane
     };
+    if qq_topbar && (root == hwnd || !front_in_root()) {
+        return None;
+    }
     let capture = |target: HWND, ox: i32, oy: i32, flags: u32| {
         let (left, top, right, bottom) = (tl.x - ox, tl.y - oy, rb.x - ox, rb.y - oy);
         if left < 0 || top < 0 || right > cr.right.min(max_x) || bottom > cr.bottom.min(max_y) {

@@ -2015,9 +2015,13 @@ impl App {
             && (cur == old.hwnd || IsChild(old.hwnd, cur) != 0)
             && !old.hidden_by_close()
             && IsHungAppWindow(old.hwnd) == 0
-            && badge::pause_guard_for(old.hwnd as usize, Duration::ZERO).is_drained()
         {
-            SetFocus(self.host);
+            // 短暂采样与切号相遇时，等本次采样结束并保持暂停至焦点交接完毕。
+            // 仍在阻塞的窗口不能拖住宿主。
+            let pause = badge::pause_guard_for(old.hwnd as usize, Duration::from_millis(40));
+            if pause.is_drained() {
+                SetFocus(self.host);
+            }
         }
         old.deactivate();
     }
@@ -2371,7 +2375,6 @@ impl App {
         let host_live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
         let active_id = self.active_id;
         for c in &mut self.clients {
-            let need_account = c.account.is_none() && c.account_probes < client::ACCOUNT_AUTO_PROBES;
             // 后台账号也要补采，但不能从重叠的桌面位置取图。
             // 飞书系禁止 PrintWindow，只有独立窗口或当前可见且未停靠的账号能屏幕取头像；
             // 其余情况先跳过，避免无头像的账号每 2 秒反复入队探测/下载。
@@ -2383,7 +2386,8 @@ impl App {
                 && IsIconic(c.hwnd) == 0
                 && IsWindowVisible(c.hwnd) != 0
                 && IsIconic(GetAncestor(c.hwnd, GA_ROOT)) == 0;
-            if !need_account && !need_avatar {
+            let need_account = should_probe_account(c, now);
+            if !need_avatar && !need_account {
                 continue;
             }
             // 下次允许重试的时间也标识本次请求。失败或没有回包时，保留重试。
@@ -6466,6 +6470,13 @@ fn reset_changed_identity(c: &mut Client, next: Option<&str>, aliases: &[String]
     true
 }
 
+// 布局和扫描可能连续触发。已有首张头像请求时，单独查账号会递增请求序号，
+// 导致尚在路上的头像即使取到了也被当作旧结果丢弃。
+fn should_probe_account(c: &Client, now: Instant) -> bool {
+    c.account.is_none() && c.account_probes < client::ACCOUNT_AUTO_PROBES
+        && (c.account_avatar.is_some() || c.avatar_probe_at.is_none_or(|due| now >= due))
+}
+
 fn prepare_avatar_probe(c: &mut Client, now: Instant) -> bool {
     if c.badge_mode != desktop::BadgeMode::Account {
         return false;
@@ -6734,6 +6745,19 @@ fn account_switch_drops_old_note_and_avatar_but_preserves_aliases() {
     let mut settings = Settings::default();
     settings.notes.insert(new.into(), "新备注".into());
     assert_eq!(settings.account_note(&c).as_deref(), Some("新备注"));
+}
+
+#[test]
+fn repeated_layout_does_not_invalidate_first_avatar_request() {
+    let mut c = test_client(1);
+    let now = Instant::now();
+    assert!(should_probe_account(&c, now));
+    let deadline = now + Duration::from_secs(2);
+    record_avatar_probe_sent(&mut c, Some(deadline));
+    assert!(!should_probe_account(&c, now + Duration::from_millis(50)));
+    assert!(!prepare_avatar_probe(&mut c, now + Duration::from_millis(50)));
+    assert!(should_probe_account(&c, deadline));
+    assert!(prepare_avatar_probe(&mut c, deadline));
 }
 
 #[test]

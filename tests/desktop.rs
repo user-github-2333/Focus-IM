@@ -769,6 +769,11 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 SetPropW(w, w!("MOW_AVATAR"), lp as HANDLE);
                 InvalidateRect(w, null(), 0);
                 UpdateWindow(w);
+                let sub = GetPropW(w, w!("MOW_SUB")) as HWND;
+                if !sub.is_null() {
+                    InvalidateRect(sub, null(), 0);
+                    UpdateWindow(sub);
+                }
             }
             // 创建真实 Win32 头像子控件，让 IUIAutomation 走与真实微信/QQ 完全一致的跨进程识别路径。
             let old = GetPropW(w, w!("MOW_ACC")) as HWND;
@@ -2902,11 +2907,16 @@ fn qq_without_accessible_avatar_uses_its_own_parked_topbar() {
         fs::copy(mock, &path).unwrap();
         let qq = spawn(&path, "--exact mock_qq_single", label);
         let q = find(&qq, w!("Chrome_WidgetWin_1"));
+        wait_for("QQ render surface ready", || !GetPropW(q, w!("MOW_SUB")).is_null());
         send(q, MOCK_SUB_RENDER, 4, 1);
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         wait_for("two distinct accounts", || list_count(host) == 2);
+        // 展开时整行中心是账号文字，折叠后命中点才位于头像中心。
+        if send(host, QUERY_STATE, 4, 0) & 1 == 0 {
+            send(host, WM_COMMAND, 111, 0);
+        }
         send(host, WM_COMMAND, 109, 0);
         wait_for("QQ parked behind WeChat", || {
             in_host(host, wa) && !GetParent(q).is_null() && GetAncestor(q, GA_ROOT) != host
