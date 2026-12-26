@@ -1511,6 +1511,20 @@ unsafe fn click_account(host: HWND, idx: usize) {
     send(host, WM_LBUTTONUP, 0, pt);
 }
 
+unsafe fn double_click_account(host: HWND, idx: usize) {
+    let pt = hit_pt(host, 1, idx as isize);
+    assert!(pt >= 0, "account {idx} missing hit point");
+    click_account(host, idx);
+    send(host, WM_LBUTTONDBLCLK, 1, pt);
+    send(host, WM_LBUTTONUP, 0, pt);
+}
+
+unsafe fn double_click_tray(host: HWND) {
+    send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+    send(host, WM_APP + 1, 1, WM_LBUTTONDBLCLK as _);
+    send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+}
+
 unsafe fn drag_account(host: HWND, from: usize, to: usize) {
     let p0 = hit_pt(host, 1, from as isize);
     let p1 = hit_pt(host, 1, to as isize);
@@ -1872,15 +1886,15 @@ unsafe fn frame_window(host: HWND, name: &str) {
 
 unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
     let icon = || send(host, WM_GETICON, ICON_BIG as _, 0);
-    let normal = icon();
     let current = || active_idx(host);
-    let tray = || send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+    let tray = || double_click_tray(host);
     let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
     let attention = |w: HWND| send(host, shell, (HSHELL_HIGHBIT | HSHELL_REDRAW) as _, w as _);
     let pulse_state = || send(host, WM_APP + 7, 0, 0);
     let total_unread = || (pulse_state() >> 8) as u32;
-    // 验证托盘真闪烁交替，且任务栏主图标全程不闪灭（始终等于 normal）。
+    // 验证托盘真闪烁交替，且同一账号和未读数下任务栏图标不会跟着闪。
     let blinking = || {
+        let normal = icon();
         wait_for("tray pulse running", || (pulse_state() & 1) != 0);
         wait_for("tray blank frame", || (pulse_state() & 2) != 0);
         assert_eq!(icon(), normal, "taskbar icon must not flash");
@@ -1890,6 +1904,7 @@ unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
         assert_eq!(icon(), normal, "taskbar icon must not flash");
     };
     let stopped = || {
+        let normal = icon();
         assert_eq!(pulse_state() & 1, 0);
         assert_eq!(icon(), normal);
         thread::sleep(Duration::from_millis(520));
@@ -2157,7 +2172,7 @@ fn first_dock_qq_notification() {
         });
         assert_ne!(IsIconic(host), 0);
         assert_eq!(active_idx(host), 0);
-        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        double_click_tray(host);
         wait_for("first QQ notification opens matching pane", || {
             in_host(host, q) && qq_fills_pane(q)
         });
@@ -2241,7 +2256,7 @@ fn mixed_desktop() {
         // 这些是独立的托盘点击，不能落入系统双击去重时间窗。
         let tray = || {
             thread::sleep(Duration::from_millis((GetDoubleClickTime().clamp(250, 500) + 80) as u64));
-            send(host, WM_APP + 1, 1, WM_LBUTTONUP as _)
+            double_click_tray(host)
         };
         let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
         let flash = |w: HWND| send(host, shell, (HSHELL_HIGHBIT | HSHELL_REDRAW) as _, w as _);
@@ -2597,14 +2612,14 @@ fn isolated_desktop() {
             wait_for("both accounts unread", || {
                 total_unread() == 2 && pulse() & 1 != 0
             });
-            send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+            double_click_tray(host);
             wait_for("open newest hardware account", || {
                 in_host(host, first) && pulse() & 1 != 0
             });
             thread::sleep(Duration::from_millis(
                 (GetDoubleClickTime().clamp(250, 500) + 80) as u64,
             ));
-            send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+            double_click_tray(host);
             wait_for("open remaining software account", || {
                 in_host(host, second) && pulse() & 1 != 0 && pulse() >> 8 == 2
             });
@@ -3089,7 +3104,7 @@ fn disabled_wechat_jump_keeps_session_on_tray_activation() {
         wait_for("host minimized", || IsIconic(host) != 0);
         send(wx, WM_SETTEXT, 0, w!("微信 (2)") as _);
         wait_for("unread confirmed", || send(host, WM_APP + 7, 0, 0) >> 8 == 2);
-        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        double_click_tray(host);
         wait_for("tray opens account", || IsIconic(host) == 0 && in_host(host, wx));
         thread::sleep(Duration::from_millis(850));
         assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
@@ -3100,7 +3115,7 @@ fn disabled_wechat_jump_keeps_session_on_tray_activation() {
 }
 
 #[test]
-fn tray_click_focuses_unread_session() {
+fn single_click_preserves_session_and_double_click_targets_unread() {
     test_desktop("tray-session", |exe, mock, label| unsafe {
         let wx_proc = spawn(mock, "--exact mock_window", label);
         let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
@@ -3136,7 +3151,7 @@ fn tray_click_focuses_unread_session() {
         assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
         assert_eq!(send(qq_w, MOCK_LAST_SESSION, 0, 0), 0);
 
-        // 2) 微信来新消息，点击 Focus-IM 托盘图标后跳过免打扰(101)并切到首个普通未读(102)。
+        // 2) 微信来新消息，双击 Focus-IM 托盘图标后跳过免打扰(101)并切到首个普通未读(102)。
         send(wx, WM_SETTEXT, 0, w!("微信 (1)") as _);
         wait_for("wechat pending unread", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
@@ -3144,7 +3159,15 @@ fn tray_click_focuses_unread_session() {
         thread::sleep(Duration::from_millis(
             (GetDoubleClickTime().clamp(250, 500) + 80) as u64,
         ));
+        ShowWindowAsync(host, SW_MINIMIZE);
+        wait_for("host minimized with unread in background", || IsIconic(host) != 0);
         send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("tray single restores previous QQ", || IsIconic(host) == 0 && in_host(host, qq_w));
+        thread::sleep(Duration::from_millis(680));
+        assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
+        assert_eq!(send(qq_w, MOCK_LAST_SESSION, 0, 0), 0);
+        assert_eq!(send(host, WM_APP + 7, 0, 0) >> 8, 1);
+        double_click_tray(host);
         wait_for("wechat focuses first normal unread session", || {
             in_host(host, wx) && send(wx, MOCK_LAST_SESSION, 0, 0) == 102
         });
@@ -3153,7 +3176,7 @@ fn tray_click_focuses_unread_session() {
             send(host, WM_APP + 7, 0, 0) == 0
         });
 
-        // 3) QQ 来新消息，点击 Focus-IM 托盘图标后跳过灰角标(201)并切到红角标普通未读(202)。
+        // 3) QQ 来新消息，双击 Focus-IM 托盘图标后跳过灰角标(201)并切到红角标普通未读(202)。
         send(qq_w, WM_SETTEXT, 0, w!("QQ (2)") as _);
         wait_for("qq pending unread", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
@@ -3161,21 +3184,26 @@ fn tray_click_focuses_unread_session() {
         thread::sleep(Duration::from_millis(
             (GetDoubleClickTime().clamp(250, 500) + 80) as u64,
         ));
-        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        double_click_tray(host);
         wait_for("qq focuses red-badge unread session", || {
             in_host(host, qq_w) && send(qq_w, MOCK_LAST_SESSION, 0, 0) == 202
         });
         send(qq_w, WM_SETTEXT, 0, w!("QQ (0)") as _);
         wait_for("qq unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
 
-        // 4) 页面已打开且账号有未读时，通过侧栏切到微信或 QQ 均自动切到对应普通未读会话；无未读时不跳转。
+        // 4) 页面已打开且账号有未读时，侧栏单击只切号，双击才跳未读；无未读时不跳转。
         send(wx, MOCK_LAST_SESSION, 1, 0);
         send(wx, WM_SETTEXT, 0, w!("微信 (3)") as _);
         wait_for("wechat unread again", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
         });
-        send(host, WM_APP + 4, 0, 0);
-        wait_for("sidebar switch to unread wechat focuses 102", || {
+        click_account(host, 0);
+        wait_for("single click switches to WeChat", || in_host(host, wx));
+        thread::sleep(Duration::from_millis(680));
+        assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
+        assert_eq!(send(host, WM_APP + 7, 0, 0) >> 8, 3);
+        double_click_account(host, 0);
+        wait_for("sidebar double click on unread wechat focuses 102", || {
             in_host(host, wx) && send(wx, MOCK_LAST_SESSION, 0, 0) == 102
         });
         send(wx, WM_SETTEXT, 0, w!("微信") as _);
@@ -3186,8 +3214,13 @@ fn tray_click_focuses_unread_session() {
         send(qq_w, MOCK_LAST_SESSION, 1, 0);
         send(qq_w, WM_SETTEXT, 0, w!("QQ (2)") as _);
         wait_for("qq unread again", || send(host, WM_APP + 7, 0, 0) & 1 != 0);
-        send(host, WM_APP + 4, 1, 0);
-        wait_for("sidebar switch to unread qq focuses 202", || {
+        click_account(host, 1);
+        wait_for("single click switches to QQ", || in_host(host, qq_w));
+        thread::sleep(Duration::from_millis(680));
+        assert_eq!(send(qq_w, MOCK_LAST_SESSION, 0, 0), 0);
+        assert_eq!(send(host, WM_APP + 7, 0, 0) >> 8, 2);
+        double_click_account(host, 1);
+        wait_for("sidebar double click on unread qq focuses 202", || {
             in_host(host, qq_w) && send(qq_w, MOCK_LAST_SESSION, 0, 0) == 202
         });
         send(qq_w, WM_SETTEXT, 0, w!("QQ (0)") as _);
@@ -3199,6 +3232,7 @@ fn tray_click_focuses_unread_session() {
         send(wx, MOCK_LAST_SESSION, 1, 0);
         send(host, WM_APP + 4, 0, 0);
         wait_for("switched to read wechat via sidebar", || in_host(host, wx));
+        double_click_account(host, 0);
         thread::sleep(Duration::from_millis(320));
         assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
 
@@ -3209,7 +3243,7 @@ fn tray_click_focuses_unread_session() {
         fs::remove_file(qq).unwrap();
         let config = exe.with_extension("json");
         let _ = fs::remove_file(config);
-        println!("PASS: tray click jumps to normal unread session on WeChat & QQ");
+        println!("PASS: single click keeps session, double click jumps to normal unread session on WeChat & QQ");
     });
 }
 
@@ -4245,25 +4279,25 @@ fn wechat_non_chat_pages_return_on_unread_wake() {
             0,
             "WA_CLICKACTIVE must keep tray pulse running"
         );
-        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        double_click_tray(host);
         wait_for("contacts page returns to chat via tray click", || {
             in_host(host, active) && send(active, MOCK_LAST_SESSION, 0, 0) == 102
         });
         send(active, WM_SETTEXT, 0, w!("微信") as _);
         wait_for("contacts unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
 
-        // 3) 页面已打开时，停在发现页的账号来新消息，通过侧栏切过去同样自动切回消息页并点中 102。
+        // 3) 页面已打开时，停在发现页的账号来新消息，通过侧栏双击切回消息页并点中 102。
         send(other, MOCK_SESSIONS, 3, 0);
         send(other, WM_SETTEXT, 0, w!("微信 (3)") as _);
         wait_for("other pending", || send(host, WM_APP + 7, 0, 0) & 1 != 0);
-        send(host, WM_APP + 4, other_idx, 0);
+        double_click_account(host, other_idx);
         wait_for("sidebar switch to unread discover wechat returns to chat 102", || {
             in_host(host, other) && send(other, MOCK_LAST_SESSION, 0, 0) == 102
         });
 
-        // 4) 当前已选中且仍有未读、停在发现页时，再次点击当前账号侧栏项也切回消息页并点中 102。
+        // 4) 当前已选中且仍有未读、停在发现页时，双击当前账号侧栏项也切回消息页并点中 102。
         send(other, MOCK_SESSIONS, 3, 0);
-        send(host, WM_APP + 4, other_idx, 0);
+        double_click_account(host, other_idx);
         wait_for("re-clicking current unread wechat returns to chat 102", || {
             in_host(host, other) && send(other, MOCK_LAST_SESSION, 0, 0) == 102
         });
@@ -4344,8 +4378,8 @@ fn reactivate_keeps_active_wechat_with_background_unread() {
             );
         }
 
-        // 手动切到微信 B：切换到微信 B 并点中未读对话 102。
-        send(host, WM_APP + 4, idx_b, 0);
+        // 双击微信 B：切换到微信 B 并点中未读对话 102。
+        double_click_account(host, idx_b);
         wait_for("manual switch to wechat B focuses unread session 102", || {
             in_host(host, wx_b) && send(wx_b, MOCK_LAST_SESSION, 0, 0) == 102
         });
@@ -4360,7 +4394,7 @@ fn reactivate_keeps_active_wechat_with_background_unread() {
         wait_for("wx_b pending again", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
         });
-        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        double_click_tray(host);
         wait_for("tray click opens unread wechat B and focuses 102", || {
             in_host(host, wx_b) && send(wx_b, MOCK_LAST_SESSION, 0, 0) == 102
         });
@@ -4579,7 +4613,7 @@ fn pane_click_gates_nchittest_and_cancels_focus_unread() {
             wait_for("cross-process nonblocking window_count updated", || {
                 total_unread() == expected && (send(host, WM_APP + 7, 0, 0) & 1) != 0
             });
-            send(host, WM_APP + 4, i_wx1, 0);
+            double_click_account(host, i_wx1);
             send(pane1, WM_PARENTNOTIFY, btn, body_lp);
             thread::sleep(Duration::from_millis(700));
             assert_eq!(
@@ -4589,13 +4623,22 @@ fn pane_click_gates_nchittest_and_cancels_focus_unread() {
             );
         }
 
-        // 3) 不点击 pane 时，切到未读账号仍正常自动定位到首个普通未读会话 102，且清空标题后未读归零。
+        // 双击后立即最小化，恢复时不能继续执行旧请求。
+        double_click_account(host, i_wx1);
+        send(host, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+        wait_for("minimized before unread work", || IsIconic(host) != 0);
+        thread::sleep(Duration::from_millis(680));
+        send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+        wait_for("restored after cancelled jump", || IsIconic(host) == 0 && in_host(host, wx1));
+        assert_eq!(send(wx1, MOCK_LAST_SESSION, 0, 0), 0);
+
+        // 3) 双击未读账号，未受打断时定位到首个普通未读会话 102。
         send(host, WM_APP + 4, i_wx2, 0);
         wait_for("switched back to wx2", || in_host(host, wx2));
         send(wx1, MOCK_LAST_SESSION, 1, 0);
         send(wx1, WM_SETTEXT, 0, w!("微信 (4)") as _);
         wait_for("wx1 unread 4 ready", || total_unread() == 4);
-        send(host, WM_APP + 4, i_wx1, 0);
+        double_click_account(host, i_wx1);
         wait_for("uninterrupted switch still focuses unread session 102", || {
             in_host(host, wx1) && send(wx1, MOCK_LAST_SESSION, 0, 0) == 102
         });
@@ -5835,7 +5878,7 @@ fn tray_double_click_debounce_and_detach_refresh() {
         let orig_b = if wx_b == wx2 { orig_wx2 } else { orig_wx1 };
         let pulse = || send(host, WM_APP + 7, 0, 0);
 
-        // 1) A 未读 3 > B 未读 2：真实双击序列 UP -> DBLCLK -> UP 与窗内重复 UP 仅触发 1 次 open_from_tray。
+        // 1) A 未读 3 > B 未读 2：真实双击序列 UP -> DBLCLK -> UP 与窗内重复 UP 仅触发一次未读跳转。
         send(wx_a, MOCK_LAST_SESSION, 1, 0);
         send(wx_b, MOCK_LAST_SESSION, 1, 0);
         send(wx_a, WM_SETTEXT, 0, w!("微信 (3)") as _);
@@ -5860,9 +5903,9 @@ fn tray_double_click_debounce_and_detach_refresh() {
         );
         assert_ne!(pulse() & 1, 0, "wx_b unread pulse must remain pending");
 
-        // 超过双击时间窗后的独立 UP 正常触发第 2 次 open_from_tray，打开 wx_b 并定位 102。
+        // 超过双击时间窗后的再次双击正常触发第二次跳转，打开 wx_b 并定位 102。
         thread::sleep(Duration::from_millis(wait_ms + 80));
-        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        double_click_tray(host);
         wait_for("post-window tray click opens wx_b 102", || {
             in_host(host, wx_b)
                 && send(wx_b, MOCK_LAST_SESSION, 0, 0) == 102

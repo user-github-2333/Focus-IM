@@ -1640,6 +1640,53 @@ fn blank_icon_preserves_alpha_transparency() {
 }
 
 #[test]
+fn taskbar_badge_keeps_logo_when_count_changes() {
+    unsafe {
+        // 用纯色图标验证两个角标彼此独立，不依赖测试机器安装任何聊天客户端。
+        let solid = |color: [u8; 4]| create_icon_from_bgra(&color.repeat(32 * 32), 32);
+        let base = solid([220, 25, 25, 255]);
+        let green = solid([10, 230, 20, 255]);
+        let blue = solid([230, 55, 10, 255]);
+        let dc = CreateCompatibleDC(null_mut());
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as _,
+                biWidth: 64, biHeight: -64, biPlanes: 1, biBitCount: 32,
+                ..Default::default()
+            }, ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let surface = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        assert!(!surface.is_null() && !ptr.is_null());
+        let old = SelectObject(dc, surface);
+        for (logo, color, label) in [
+            (green, 0x14e60a, None),
+            (green, 0x14e60a, Some("2")),
+            (blue, 0x0a37e6, Some("2")),
+            (blue, 0x0a37e6, Some("9+")),
+        ] {
+            let icon = taskbar_composite(base, logo, label);
+            assert!(!icon.is_null());
+            std::ptr::write_bytes(ptr.cast::<u32>(), 0, 64 * 64);
+            assert_ne!(DrawIconEx(dc, 0, 0, icon, 64, 64, 0, null_mut(), DI_NORMAL), 0);
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts(ptr.cast::<u32>(), 64 * 64);
+            assert_eq!(pixels[48 * 64 + 48] & 0xffffff, color);
+            let red = pixels[..32 * 64].iter().filter(|p| {
+                let [b, g, r, _] = p.to_le_bytes();
+                r > 200 && b < 100 && g < 100
+            }).count();
+            assert_eq!(red > 250, label.is_some());
+            DestroyIcon(icon);
+        }
+        SelectObject(dc, old);
+        DeleteObject(surface);
+        DeleteDC(dc);
+        for icon in [green, blue, base] { DestroyIcon(icon); }
+    }
+}
+
+#[test]
 fn badge_icon_rendering_and_overlay_api() {
     assert_eq!(badge_label(0), None);
     assert_eq!(badge_label(1).as_deref(), Some("1"));

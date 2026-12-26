@@ -720,7 +720,27 @@ pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> 
     find_render_subwindow_info(w).map(|(sub, ox, oy, _)| (sub, ox, oy))
 }
 
-// 飞书系仅在可见区域读取导航角标或会话数字角标窄条。遮挡、移位时放弃，绝不回退 PrintWindow。
+// ClientToScreen 在原坐标上累加窗口偏移，每次校验都必须从客户区原点开始。
+fn same_origin(expected: POINT, translate: impl FnOnce(&mut POINT) -> bool) -> bool {
+    let mut current = POINT::default();
+    translate(&mut current) && current.x == expected.x && current.y == expected.y
+}
+
+#[test]
+fn origin_check_does_not_accumulate_sidebar_or_monitor_offset() {
+    let expected = POINT { x: 110, y: -212 };
+    for _ in 0..3 {
+        assert!(same_origin(expected, |p| {
+            p.x += 110;
+            p.y -= 212;
+            true
+        }));
+    }
+    assert!(!same_origin(expected, |p| { p.x += 111; p.y -= 212; true }));
+    assert!(!same_origin(POINT::default(), |_| false));
+}
+
+// 飞书系和钉钉仅在可见区域读取角标窄条。遮挡、移位时放弃，绝不回退 PrintWindow。
 unsafe fn visible_strip(
     w: HWND,
     dc: HDC,
@@ -768,12 +788,7 @@ unsafe fn visible_strip(
                 [l, (l + r) / 2, r - 1].iter().all(|x| belongs(sl + x - left, cy))
             })
     };
-    // ClientToScreen 会原地修改坐标，每次必须从客户区原点重新转换。
-    // 重复传入已经转换过的 POINT 会把侧栏宽度等偏移累加，误判窗口移动。
-    let stable = || {
-        let mut current = POINT::default();
-        ClientToScreen(w, &mut current) != 0 && current.x == origin.x && current.y == origin.y
-    };
+    let stable = || same_origin(origin, |p| ClientToScreen(w, p) != 0);
     if !uncovered() || !stable() {
         return None;
     }
@@ -1000,8 +1015,52 @@ pub(crate) unsafe fn find_wechat_badge_row(
     find_row_badge(w, Kind::WeChat, rows, (34, 3, 66, 26), templates)
 }
 
-// 按行矩形与角标相对偏移采样红色数字角标。偏移为 DIP，负值表示从行右/下边缘回退，
-// 便于适配徽标在行尾（钉钉）而不是头像右上角（微信/飞书）的客户端。
+// 负偏移相对于行的右边或下边。识别与点击后复核使用完全相同的像素范围。
+fn row_badge_box(
+    (l, t, r, b): (i32, i32, i32, i32),
+    (x, y, x2, y2): (i32, i32, i32, i32),
+    dpi: i32,
+) -> (i32, i32, i32, i32) {
+    let edge = |lo: i32, hi: i32, d: i32| {
+        let offset = (d.abs() * dpi + 48) / 96;
+        if d < 0 { hi - offset } else { lo + offset }
+    };
+    (edge(l, r, x), edge(t, b, y), edge(l, r, x2), edge(t, b, y2))
+}
+
+#[test]
+fn session_badges_follow_the_correct_edge_at_scaled_dpi() {
+    assert_eq!(row_badge_box((144, 92, 384, 152), (-52, 20, -6, 52), 96),
+        (332, 112, 378, 144));
+    assert_eq!(row_badge_box((180, 115, 480, 190), (-52, 20, -6, 52), 120),
+        (415, 140, 472, 180));
+    assert_eq!(row_badge_box((168, 64, 420, 126), (34, 6, 62, 28), 96),
+        (202, 70, 230, 92));
+}
+
+// 必须拿到正常的可见帧才能确认数字消失。接口失败、遮挡或纯色空帧均返回未确认。
+pub(crate) unsafe fn visible_row_cleared(
+    w: HWND,
+    row: (i32, i32, i32, i32),
+    offsets: (i32, i32, i32, i32),
+    templates: &Templates,
+) -> bool {
+    let (l, t, r, b) = row;
+    let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
+    let rect @ (x, y, x2, y2) = row_badge_box(row, offsets, dpi);
+    if x < l || x2 > r || y < t || y2 > b || x2 <= x || y2 <= y {
+        return false;
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() { return false; }
+    let frame = visible_strip(w, dc, rect, dpi, &[Some(rect)]);
+    DeleteDC(dc);
+    frame.is_some_and(|p| {
+        p.windows(2).any(|v| (v[0] & 0xffffff) != (v[1] & 0xffffff))
+            && !is_numbered_red_badge(&p, (x2 - x) as usize, dpi as usize, templates)
+    })
+}
+
 pub(crate) unsafe fn find_row_badge(
     w: HWND,
     kind: Kind,
@@ -1017,17 +1076,14 @@ pub(crate) unsafe fn find_row_badge(
         return None;
     }
     let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
-    let px = |n: i32| (n * dpi + 48) / 96;
     let mut boxes = Vec::with_capacity(rows.len());
     let (mut min_l, mut min_t, mut max_r, mut max_b) = (i32::MAX, i32::MAX, 0i32, 0i32);
-    let (dx0, dy0, dx1, dy1) = badge;
-    for &(l, t, r, b) in rows {
-        let ax = |d: i32| if d < 0 { r + px(d) } else { l + px(d) };
-        let ay = |d: i32| if d < 0 { b + px(d) } else { t + px(d) };
-        let bl = ax(dx0).max(l).clamp(0, client.right);
-        let bt = ay(dy0).max(t).clamp(0, client.bottom);
-        let br = ax(dx1).min(r).clamp(0, client.right);
-        let bb = ay(dy1).min(b).clamp(0, client.bottom);
+    for &row @ (l, t, r, b) in rows {
+        let (bl, bt, br, bb) = row_badge_box(row, badge, dpi);
+        let bl = bl.max(l).clamp(0, client.right);
+        let bt = bt.max(t).clamp(0, client.bottom);
+        let br = br.min(r).clamp(0, client.right);
+        let bb = bb.min(b).clamp(0, client.bottom);
         if br > bl + 4 && bb > bt + 4 {
             min_l = min_l.min(bl);
             min_t = min_t.min(bt);

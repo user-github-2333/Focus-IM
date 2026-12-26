@@ -83,7 +83,7 @@ fn tray_dblclick_window_ms(sys_ms: u32) -> u64 {
     sys_ms.clamp(250, 500) as u64
 }
 
-fn should_ignore_tray_click(
+fn should_skip_tray_restore(
     msg: u32,
     now: Instant,
     last_open: &mut Option<Instant>,
@@ -338,6 +338,7 @@ struct App {
     dark: bool,
     tray: bool,
     last_tray_open: Option<Instant>,
+    sidebar_click: Option<(u64, bool)>,
     skip_next_tray_up: bool,
     tray_v4: bool,
     tray_popup_available: bool,
@@ -479,6 +480,7 @@ impl App {
             dark,
             tray,
             last_tray_open: None,
+            sidebar_click: None,
             skip_next_tray_up: false,
             tray_v4,
             tray_popup_available: true,
@@ -2153,14 +2155,8 @@ impl App {
     }
 
     unsafe fn select_account(&mut self, i: usize) {
-        let should_focus = self
-            .clients
-            .get(i)
-            .is_some_and(|c| c.embedded.is_some() && (c.unread() || c.pending.is_some()));
+        // 单击和键盘切号只激活应用，保留客户端当前页面。
         self.select(i, true);
-        if should_focus {
-            self.focus_unread(i, false);
-        }
     }
 
     unsafe fn toggle_sidebar(&mut self) {
@@ -3424,13 +3420,6 @@ impl App {
         }
     }
 
-    unsafe fn open_from_tray(&mut self) {
-        let target = self.pending();
-        let target_id = target.and_then(|i| self.clients.get(i)).map(|c| c.id);
-        self.show(target);
-        self.focus_unread_by_id(target_id, false);
-    }
-
     unsafe fn open_unread_explicit(&mut self) {
         let target = self.pending().or_else(|| self.best_unread());
         let target_id = target.and_then(|i| self.clients.get(i)).map(|c| c.id);
@@ -3543,7 +3532,8 @@ impl App {
         if let Some(idx) = self.active_index() {
             self.avoid_hidden_by_close(idx);
         }
-        if let Some(idx) = self.active_index() {
+        // 只恢复窗口时保留待处理提醒，避免双击的首个 UP 改变未读优先级。
+        if let Some(idx) = self.active_index().filter(|_| target.is_some()) {
             if self.clients[idx].embedded.is_some() && !self.clients[idx].hidden_by_close() {
                 self.clients[idx].acknowledge();
                 let num = self.clients[idx].number;
@@ -3552,7 +3542,11 @@ impl App {
             }
         }
         let has_blocked_hidden = self.has_blocked_hidden_client();
-        if has_blocked_hidden {
+        if has_blocked_hidden && IsIconic(self.host) != 0 {
+            // SWP_SHOWWINDOW 只改变可见性，不能还原最小化窗口。异步还原避免等待子窗口。
+            ShowWindowAsync(self.host, SW_RESTORE);
+            SetForegroundWindow(self.host);
+        } else if has_blocked_hidden {
             SetWindowPos(
                 self.host,
                 null_mut(),
@@ -3866,7 +3860,7 @@ impl App {
             ui::WIN_CLOSE => {
                 PostMessageW(host, WM_CLOSE, 0, 0);
             }
-            desktop::OPEN => self.open_from_tray(),
+            desktop::OPEN => self.show(None),
             desktop::RESTORE_NORMAL => self.show(None),
             desktop::OPEN_UNREAD => self.open_unread_explicit(),
             desktop::SCENARIOS => self.queue_modal(PendingModal::ScenarioDialog),
@@ -4269,6 +4263,7 @@ impl App {
                 return Some(0);
             }
             WM_LBUTTONDOWN => {
+                self.sidebar_click = None;
                 self.keyboard_focus = false;
                 self.hover_card.hide();
                 let hit = self.hit_at_lparam(lp);
@@ -4328,6 +4323,11 @@ impl App {
                 if let Some((drag_id, _, _)) = drag_start {
                     if let ui::Hit::Account(_) = hit {
                         if let Some(idx) = self.index_of(drag_id) {
+                            let c = &self.clients[idx];
+                            // 单击会确认纯闪烁提醒，双击时仍要允许查找该账号的未读会话。
+                            let flash_only = !c.badge && c.unread_count() == 0
+                                && (c.unread() || c.pending.is_some());
+                            self.sidebar_click = Some((drag_id, flash_only));
                             self.select_account(idx);
                             return Some(0);
                         }
@@ -4340,13 +4340,19 @@ impl App {
                 }
             }
             WM_LBUTTONDBLCLK => {
+                let first = self.sidebar_click.take();
                 let hit = self.hit_at_lparam(lp);
                 if let ui::Hit::Account(vis_i) = hit {
                     let vis = self.visible_indices();
                     if let Some(&idx) = vis.get(vis_i) {
-                        if self.clients[idx].embedded.is_none() {
-                            let id = self.clients[idx].id;
-                            self.dock_by_id(id);
+                        let c = &self.clients[idx];
+                        if c.embedded.is_none() {
+                            self.dock_by_id(c.id);
+                        } else if self.active_id == Some(c.id)
+                            && first.is_some_and(|(id, flash)| id == c.id && (flash || c.unread()))
+                        {
+                            // 未读筛选和异步刷新可能改变可见行，必须与首次单击的账号一致。
+                            self.focus_unread(idx, false);
                         }
                     }
                 }
@@ -4559,6 +4565,13 @@ impl App {
                 }
             }
             client::NEXT_UNREAD_MISS => {
+                // 工作线程找不到下一项后，宿主可能已经收起或失活，不能再跳到别的账号。
+                let foreground = GetForegroundWindow();
+                if self.modal_open || IsIconic(w) != 0 || IsWindowVisible(w) == 0
+                    || (!foreground.is_null() && foreground != w)
+                {
+                    return Some(0);
+                }
                 let hwnd = wp;
                 let gen = lp as u64;
                 if let Some(cur) = self.active_index() {
@@ -4756,13 +4769,14 @@ impl App {
                 desktop::TrayEvent::DoubleClick => {
                     self.tray_popup.hide();
                     let window_ms = tray_dblclick_window_ms(GetDoubleClickTime());
-                    let _ = should_ignore_tray_click(
+                    let _ = should_skip_tray_restore(
                         WM_LBUTTONDBLCLK,
                         Instant::now(),
                         &mut self.last_tray_open,
                         &mut self.skip_next_tray_up,
                         window_ms,
                     );
+                    self.open_unread_explicit();
                     return Some(0);
                 }
                 desktop::TrayEvent::Select { from_nin_select } => {
@@ -4781,7 +4795,7 @@ impl App {
                         self.last_tray_lbuttonup = Some(now);
                     }
                     let window_ms = tray_dblclick_window_ms(GetDoubleClickTime());
-                    if should_ignore_tray_click(
+                    if should_skip_tray_restore(
                         WM_LBUTTONUP,
                         now,
                         &mut self.last_tray_open,
@@ -4790,7 +4804,7 @@ impl App {
                     ) {
                         return Some(0);
                     }
-                    self.open_from_tray();
+                    self.show(None);
                 }
                 desktop::TrayEvent::ContextMenu => {
                     self.tray_popup.hide();
@@ -6723,17 +6737,17 @@ fn tray_double_click_debounce_and_window_boundary() {
     assert_eq!(tray_dblclick_window_ms(380), 380);
     assert_eq!(tray_dblclick_window_ms(900), 500);
 
-    // 真实 Win32 双击序列 UP -> DBLCLK -> UP：第 1 次 UP 放行，DBLCLK 与紧随的单次 UP 被忽略。
+    // 真实 Win32 双击序列 UP -> DBLCLK -> UP：第一次 UP 恢复，DBLCLK 独立跳转，随后的 UP 不再恢复。
     let mut last_open = None;
     let mut skip_next_up = false;
-    assert!(!should_ignore_tray_click(
+    assert!(!should_skip_tray_restore(
         WM_LBUTTONUP,
         t0,
         &mut last_open,
         &mut skip_next_up,
         win
     ));
-    assert!(should_ignore_tray_click(
+    assert!(should_skip_tray_restore(
         WM_LBUTTONDBLCLK,
         t0 + Duration::from_millis(60),
         &mut last_open,
@@ -6742,7 +6756,7 @@ fn tray_double_click_debounce_and_window_boundary() {
     ));
     assert!(skip_next_up);
     // 即使双击余振 UP 延迟超过时间窗，紧随 DBLCLK 的那一次 UP 仍被吞掉且复位标志。
-    assert!(should_ignore_tray_click(
+    assert!(should_skip_tray_restore(
         WM_LBUTTONUP,
         t0 + Duration::from_millis(win + 200),
         &mut last_open,
@@ -6751,7 +6765,7 @@ fn tray_double_click_debounce_and_window_boundary() {
     ));
     assert!(!skip_next_up);
     // 复位后的独立单击（已超时间窗）正常放行。
-    assert!(!should_ignore_tray_click(
+    assert!(!should_skip_tray_restore(
         WM_LBUTTONUP,
         t0 + Duration::from_millis(win + 201),
         &mut last_open,
@@ -6762,21 +6776,21 @@ fn tray_double_click_debounce_and_window_boundary() {
     // 时间窗内连发 UP -> UP：窗口边界前忽略，到达窗口边界放行。
     let mut last_open = None;
     let mut skip_next_up = false;
-    assert!(!should_ignore_tray_click(
+    assert!(!should_skip_tray_restore(
         WM_LBUTTONUP,
         t0,
         &mut last_open,
         &mut skip_next_up,
         win
     ));
-    assert!(should_ignore_tray_click(
+    assert!(should_skip_tray_restore(
         WM_LBUTTONUP,
         t0 + Duration::from_millis(win - 1),
         &mut last_open,
         &mut skip_next_up,
         win
     ));
-    assert!(!should_ignore_tray_click(
+    assert!(!should_skip_tray_restore(
         WM_LBUTTONUP,
         t0 + Duration::from_millis(win),
         &mut last_open,

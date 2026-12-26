@@ -5019,19 +5019,37 @@ unsafe fn send_real_click(scope: ClickScope, kind: Kind, br: windows::Win32::Fou
     sent != 0
 }
 
+// QQ NT 可以同时保留多个 Chromium 渲染子窗。只给目标行下方可见的实际窗口投递。
+unsafe fn qq_click_target(scope: ClickScope, br: windows::Win32::Foundation::RECT) -> Option<HWND> {
+    if GetForegroundWindow() != scope.host || br.left >= br.right || br.top >= br.bottom {
+        return None;
+    }
+    let hit = WindowFromPoint(POINT { x: (br.left + br.right) / 2, y: (br.top + br.bottom) / 2 });
+    if hit.is_null() || IsWindowVisible(hit) == 0 || IsWindowEnabled(hit) == 0 {
+        return None;
+    }
+    if hit == scope.hwnd { return Some(hit); }
+    let mut class = [0; 64];
+    let n = GetClassNameW(hit, class.as_mut_ptr(), class.len() as i32);
+    (IsChild(scope.hwnd, hit) != 0
+        && String::from_utf16_lossy(&class[..n as usize]) == "Chrome_RenderWidgetHostHWND")
+        .then_some(hit)
+}
+
 unsafe fn activate_uia_element(
     scope: ClickScope,
     kind: Kind,
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     cancel_gen: u64,
 ) -> bool {
-    let hwnd = scope.hwnd;
     use windows::Win32::UI::Accessibility::{
         IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
         IUIAutomationSelectionItemPattern, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
         UIA_SelectionItemPatternId,
     };
-    if !focus_gen_active(cancel_gen) {
+    if !focus_gen_active(cancel_gen)
+        || !is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid)
+    {
         return false;
     }
     let sel = el
@@ -5106,18 +5124,7 @@ unsafe fn activate_uia_element(
             if send_real_click(scope, kind, br, cancel_gen) {
                 return true;
             }
-        } else {
-            let click_target = if kind.chromium() {
-                let sub =
-                    FindWindowExW(hwnd, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null());
-                if sub.is_null() {
-                    hwnd
-                } else {
-                    sub
-                }
-            } else {
-                hwnd
-            };
+        } else if let Some(click_target) = qq_click_target(scope, br) {
             if post_client_click(click_target, br, cancel_gen, scope) {
                 return true;
             }
@@ -5664,20 +5671,13 @@ unsafe fn focus_qq_unread(
                     .CurrentClassName()
                     .map(|s| class_has_token(&s.to_string(), "recent-contact-item--selected"))
                     .unwrap_or(true);
-                if !selected_now && focus_gen_active(cancel_gen) {
+                if !selected_now && focus_gen_active(cancel_gen)
+                    && qq_contact_item_unread(&raw, &item, cancel_gen)
+                {
                     if let Ok(br) = item.CurrentBoundingRectangle() {
-                        let sub = FindWindowExW(
-                            hwnd,
-                            null_mut(),
-                            w!("Chrome_RenderWidgetHostHWND"),
-                            null(),
-                        );
-                        post_client_click(
-                            if sub.is_null() { hwnd } else { sub },
-                            br,
-                            cancel_gen,
-                            click_scope,
-                        );
+                        if let Some(target) = qq_click_target(click_scope, br) {
+                            post_client_click(target, br, cancel_gen, click_scope);
+                        }
                     }
                 }
                 return Some(pos);
@@ -5765,8 +5765,8 @@ unsafe fn focus_pixel_unread(
     };
     if !send_real_click(scope, kind, br, cancel_gen) { return None; }
     // 只确认观察得到的变化。收到点击后不重试，避免重排时误开下一条。
-    for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(90));
+    for delay in [90, 150, 250] {
+        std::thread::sleep(Duration::from_millis(delay));
         if GetForegroundWindow() != scope.host
             || !is_active_embedded(scope.host, scope.pane, hwnd, scope.pid) { break; }
         if kind == Kind::Feishu {
@@ -5776,8 +5776,9 @@ unsafe fn focus_pixel_unread(
             {
                 return Some(PixelJump::Confirmed(idx));
             }
-        } else if badge::find_row_badge(hwnd, kind, &[row], offsets, tmpl).is_none() {
-            return Some(PixelJump::Dispatched);
+        }
+        if badge::visible_row_cleared(hwnd, row, offsets, tmpl) {
+            return Some(PixelJump::Confirmed(idx));
         }
     }
     Some(PixelJump::Dispatched)
@@ -5808,8 +5809,17 @@ unsafe fn focus_unread_with_retry(
         if !sleep_until_cancel(delay_ms, cancel_gen) {
             return Some(None); // 已被用户点击对话或新切号取消，立即中止
         }
-        if !is_active_embedded(host, pane, hwnd, pid) {
-            return Some(None); // 用户已切走或弹出，直接放弃不再回退
+        // 首次从托盘、最小化或后台停靠状态恢复时，等容器就位再查找。
+        // 用户切号、隐藏或退出会改变 cancel_gen，旧任务不得重新激活窗口。
+        for _ in 0..12 {
+            if is_active_embedded(host, pane, hwnd, pid) { break; }
+            if !sleep_until_cancel(30, cancel_gen) { return Some(None); }
+        }
+        let foreground = GetForegroundWindow();
+        if !is_active_embedded(host, pane, hwnd, pid)
+            || (!foreground.is_null() && foreground != host) || !focus_gen_active(cancel_gen)
+        {
+            return Some(None);
         }
         let scope = ClickScope {
             host,
