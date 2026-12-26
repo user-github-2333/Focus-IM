@@ -6557,7 +6557,11 @@ fn taskbar_icon_changes_keep_the_host_caption_free() {
         // 托盘隐藏期间更新图标不能把主窗口带出来。
         SendMessageW(host, WM_SETICON, ICON_BIG as usize, icon as isize);
         assert_eq!(IsWindowVisible(host), 0);
-        ShowWindow(host, SW_SHOWNOACTIVATE);
+        // 与主窗口一样重算非客户区，避免并行运行的其他测试窗口裁掉采样点。
+        assert_ne!(SetWindowPos(
+            host, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        ), 0);
         UpdateWindow(host);
         let style = GetWindowLongW(host, GWL_STYLE);
         assert_ne!(style as u32 & WS_VISIBLE, 0);
@@ -6568,12 +6572,25 @@ fn taskbar_icon_changes_keep_the_host_caption_free() {
             let dc = GetWindowDC(host);
             assert!(!dc.is_null());
             let marker = SetPixel(dc, 240, 12, 0x00E4BE31);
+            ReleaseDC(host, dc);
             assert_ne!(marker, u32::MAX);
             SendMessageW(host, WM_SETICON, kind as usize, image as isize);
-            let after = GetPixel(dc, 240, 12);
-            ReleaseDC(host, dc);
-            assert_eq!(after, marker, "caption painted for icon {kind}");
             assert_eq!(GetWindowLongW(host, GWL_STYLE), style);
+            // 可见样式变化可能让旧 DC 的剪裁区失效。只在 CLR_INVALID 时重取 DC，
+            // 不重绘标记或重发消息，首个可读像素必须保持原色。
+            let mut after = u32::MAX;
+            for _ in 0..10 {
+                let dc = GetWindowDC(host);
+                assert!(!dc.is_null());
+                after = GetPixel(dc, 240, 12);
+                ReleaseDC(host, dc);
+                if after != u32::MAX {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_ne!(after, u32::MAX, "caption pixel unreadable for icon {kind}");
+            assert_eq!(after, marker, "caption painted for icon {kind}");
             assert_eq!(SendMessageW(host, WM_GETICON, kind as usize, 0), image as isize);
         }
         DestroyWindow(host);
