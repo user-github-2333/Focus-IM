@@ -3367,7 +3367,9 @@ impl Client {
             }
         }
     }
-    pub unsafe fn activate(&mut self) {
+    // 激活只恢复窗口和输入焦点。由上层在明确选中账号或处理未读时确认提醒，
+    // 避免托盘双击的首个 UP 清掉当前账号的待处理状态。
+    pub unsafe fn activate(&self) {
         if !self.valid() || self.hidden_by_close() {
             return;
         }
@@ -3377,7 +3379,6 @@ impl Client {
         {
             return;
         }
-        self.acknowledge();
         if IsIconic(self.hwnd) != 0 || (self.embedded.is_some() && IsZoomed(self.hwnd) != 0) {
             ShowWindow(self.hwnd, SW_RESTORE);
         }
