@@ -55,6 +55,7 @@ const DBLCLK_MAX_TIMER: usize = 12;
 const UPDATE_DELAY_TIMER: usize = 13;
 const UPDATE_PERIOD_TIMER: usize = 14;
 const FAST_BADGE_TIMER: usize = 15;
+const TASKBAR_REFRESH_TIMER: usize = 16;
 const UPDATE_DELAY_MS: u32 = 30_000;
 const UPDATE_PERIOD_MS: u32 = 6 * 60 * 60 * 1000;
 const WECHAT_FAST_BADGE_MS: u32 = 280;
@@ -4834,6 +4835,12 @@ impl App {
                 }
                 desktop::TrayEvent::Ignore => (),
             },
+            WM_TIMER if wp == TASKBAR_REFRESH_TIMER => {
+                KillTimer(w, TASKBAR_REFRESH_TIMER);
+                if IsWindowVisible(w) != 0 {
+                    self.taskbar_badge.reapply(w, self.total_unread());
+                }
+            }
             _ if m == self.taskbar_btn && m != 0 => {
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
@@ -5828,6 +5835,13 @@ unsafe fn handle_nchittest(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
 }
 
 unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    // 从托盘恢复常在借用 App 期间同步重入。按钮就绪事件若未送达，显示后再补交一次。
+    if m == WM_SHOWWINDOW {
+        KillTimer(w, TASKBAR_REFRESH_TIMER);
+        if wp != 0 {
+            SetTimer(w, TASKBAR_REFRESH_TIMER, 350, None);
+        }
+    }
     // ShowWindow 同步重入时 APP 可能正被借用，先取消仍在等待的会话操作。
     if (m == WM_ACTIVATE && wp as u16 == WA_INACTIVE as u16)
         || (m == WM_SIZE && wp as u32 == SIZE_MINIMIZED)
