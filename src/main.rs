@@ -5902,7 +5902,9 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
             return 0;
         }
         WM_NCACTIVATE if IsIconic(w) == 0 => return 1,
-        WM_SETTEXT => {
+        WM_SETTEXT | WM_SETICON => {
+            // DefWindowProc 更新标题或大小图标时会直接把系统标题栏画到无边框客户区，
+            // 绕过 WM_NCPAINT。仅在默认处理期间去掉可见样式，仍让系统保存标题和图标。
             let style = GetWindowLongW(w, GWL_STYLE) as u32;
             if style & WS_VISIBLE != 0 {
                 SetWindowLongW(w, GWL_STYLE, (style & !WS_VISIBLE) as i32);
@@ -6530,6 +6532,53 @@ fn open_account_target_checks_stable_id_embedded_and_valid() {
     let reordered = [(400u64, true, true), (100u64, true, true)];
     assert_eq!(resolve_open_account_target(&reordered, 400), Some(0));
     assert_eq!(resolve_open_account_target(&reordered, 100), Some(1));
+}
+
+#[test]
+fn taskbar_icon_changes_keep_the_host_caption_free() {
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let name = w!("FocusWindow.CaptionTest");
+        let class = WNDCLASSW {
+            hInstance: module,
+            lpfnWndProc: Some(winproc),
+            lpszClassName: name,
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        let host = CreateWindowExW(
+            WS_EX_NOACTIVATE, name, w!("Caption test"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            30, 30, 480, 100, null_mut(), null_mut(), module, null(),
+        );
+        assert!(!host.is_null());
+        let icon = LoadIconW(null_mut(), IDI_INFORMATION);
+        assert!(!icon.is_null());
+        // 托盘隐藏期间更新图标不能把主窗口带出来。
+        SendMessageW(host, WM_SETICON, ICON_BIG as usize, icon as isize);
+        assert_eq!(IsWindowVisible(host), 0);
+        ShowWindow(host, SW_SHOWNOACTIVATE);
+        UpdateWindow(host);
+        let style = GetWindowLongW(host, GWL_STYLE);
+        assert_ne!(style as u32 & WS_VISIBLE, 0);
+        let other = LoadIconW(null_mut(), IDI_QUESTION);
+        assert!(!other.is_null());
+        // 直接读测试窗口顶部，单查 WM_GETICON 无法发现系统标题栏覆盖了客户区。
+        for (kind, image) in [(ICON_BIG, other), (ICON_SMALL, icon), (ICON_SMALL, other)] {
+            let dc = GetWindowDC(host);
+            assert!(!dc.is_null());
+            let marker = SetPixel(dc, 240, 12, 0x00E4BE31);
+            assert_ne!(marker, u32::MAX);
+            SendMessageW(host, WM_SETICON, kind as usize, image as isize);
+            let after = GetPixel(dc, 240, 12);
+            ReleaseDC(host, dc);
+            assert_eq!(after, marker, "caption painted for icon {kind}");
+            assert_eq!(GetWindowLongW(host, GWL_STYLE), style);
+            assert_eq!(SendMessageW(host, WM_GETICON, kind as usize, 0), image as isize);
+        }
+        DestroyWindow(host);
+        UnregisterClassW(name, module);
+    }
 }
 
 #[cfg(test)]
