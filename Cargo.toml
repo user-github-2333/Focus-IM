@@ -7,7 +7,7 @@ publish = false
 # Cargo 目标名沿用小写 focus-im（编译产物 target/release/focus-im.exe）；
 # 发布时按程序名上传为 Focus-IM.exe，程序内对文件名的判断不区分大小写。
 [[bin]]
-name = "focus-im"
+name = "badge-lab"
 path = "src/main.rs"
 
 [dependencies]

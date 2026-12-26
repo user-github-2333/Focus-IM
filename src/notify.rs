@@ -539,7 +539,9 @@ unsafe fn taskbar_composite(base: HICON, logo: HICON, label: Option<&str>) -> HI
 pub struct TaskbarBadge {
     client: Option<(u32, u64)>,
     logo: HICON,
+    logo_retry: Option<Instant>,
     composite: HICON,
+    previous: HICON,
     face: Option<u32>,
     list: Option<windows::Win32::UI::Shell::ITaskbarList3>,
     cache: HashMap<(String, i32), HICON>,
@@ -554,7 +556,9 @@ impl TaskbarBadge {
         Self {
             client: None,
             logo: null_mut(),
+            logo_retry: None,
             composite: null_mut(),
+            previous: null_mut(),
             face: None,
             list: None,
             cache: HashMap::new(),
@@ -589,12 +593,32 @@ impl TaskbarBadge {
     }
 
     pub unsafe fn set_client(&mut self, key: Option<(u32, u64)>) {
-        if key == self.client { return; }
+        self.refresh_client(key, Instant::now(), |pid| platform_logo(pid));
+    }
+
+    unsafe fn refresh_client(
+        &mut self,
+        key: Option<(u32, u64)>,
+        now: Instant,
+        extract: impl FnOnce(u32) -> HICON,
+    ) {
+        let changed = key != self.client;
+        if !changed && !self.logo_retry.is_some_and(|due| now >= due) {
+            return;
+        }
+        let logo = key.map_or(null_mut(), |(pid, _)| extract(pid));
+        self.logo_retry = (key.is_some() && logo.is_null())
+            .then(|| now + Duration::from_secs(3));
+        if !changed && logo.is_null() {
+            return;
+        }
         self.client = key;
         self.face = None;
         self.shown_size = 0;
-        if !self.logo.is_null() { DestroyIcon(self.logo); }
-        self.logo = key.map_or(null_mut(), |(pid, _)| platform_logo(pid));
+        if !self.logo.is_null() {
+            DestroyIcon(self.logo);
+        }
+        self.logo = logo;
     }
 
     unsafe fn update_face(&mut self, host: HWND, unread: u32) {
@@ -607,21 +631,26 @@ impl TaskbarBadge {
             SendMessageW(host, WM_SETICON, ICON_BIG as usize, icon as isize);
             SendMessageW(host, WM_SETICON, ICON_SMALL as usize, icon as isize);
         }
-        if !self.composite.is_null() { DestroyIcon(self.composite); }
-        self.composite = new;
-        self.face = Some(count);
+        // 保留上一帧到下次切换，避免异步查询还在使用刚被替换的窗口图标。
+        if !self.previous.is_null() {
+            DestroyIcon(self.previous);
+        }
+        self.previous = std::mem::replace(&mut self.composite, new);
+        self.face = (self.logo.is_null() || !new.is_null()).then_some(count);
     }
 
     pub unsafe fn sync(&mut self, host: HWND, total_unread: u32) {
         let dpi = GetDpiForWindow(host).clamp(96, 480);
         let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
-        if self.shown == total_unread && self.shown_size == size {
+        if self.shown == total_unread && self.shown_size == size && self.face.is_some() {
             return;
         }
         self.apply(host, total_unread, size);
     }
 
     pub unsafe fn reapply(&mut self, host: HWND, total_unread: u32) {
+        // 同一窗口重新加入任务栏时，Explorer 的按钮是新的，不能沿用旧按钮的显示缓存。
+        self.face = None;
         let dpi = GetDpiForWindow(host).clamp(96, 480);
         let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
         self.apply(host, total_unread, size);
@@ -638,8 +667,11 @@ impl TaskbarBadge {
             return;
         };
         let whwnd = windows::Win32::Foundation::HWND(host);
-        // 复合图标已含右上角数字。取不到平台图标时保留 Windows 原生数字叠加。
-        let icon = if let Some(label) = badge_label(total_unread).filter(|_| self.composite.is_null()) {
+        // Explorer 可能使用程序资源或分组图标，单独向任务栏提交当前应用标识。
+        // 主窗的合成图标仍提供右上角数字，并兼容不显示系统叠加图标的设置。
+        let icon = if !self.logo.is_null() && !self.composite.is_null() {
+            self.logo
+        } else if let Some(label) = badge_label(total_unread) {
             let key = (label.clone(), size);
             let icon = *self
                 .cache
@@ -676,7 +708,7 @@ impl TaskbarBadge {
 
 impl Drop for TaskbarBadge {
     fn drop(&mut self) {
-        for icon in self.cache.values().copied().chain([self.logo, self.composite]) {
+        for icon in self.cache.values().copied().chain([self.logo, self.composite, self.previous]) {
             if !icon.is_null() {
                 unsafe {
                     DestroyIcon(icon);
@@ -1636,6 +1668,28 @@ fn blank_icon_preserves_alpha_transparency() {
         DeleteObject(surf);
         DeleteDC(dc);
         DestroyIcon(blank);
+    }
+}
+
+#[test]
+fn taskbar_logo_retries_transient_failures_and_invalidates_on_switch() {
+    unsafe {
+        let mut badge = TaskbarBadge::new();
+        let key = Some((23, 100));
+        let now = Instant::now();
+        badge.refresh_client(key, now, |_| null_mut());
+        let due = badge.logo_retry.unwrap();
+        badge.refresh_client(key, now, |_| panic!("retry too early"));
+        badge.face = Some(0);
+        badge.shown_size = 16;
+        badge.refresh_client(key, due, |_| create_badge_icon("1", 32));
+        assert!(!badge.logo.is_null() && badge.logo_retry.is_none());
+        assert_eq!((badge.face, badge.shown_size), (None, 0));
+        badge.refresh_client(key, due + Duration::from_secs(60), |_| panic!("already loaded"));
+        badge.refresh_client(Some((23, 101)), due, |_| null_mut());
+        assert!(badge.logo.is_null() && badge.logo_retry.is_some());
+        badge.refresh_client(None, due, |_| panic!("no client"));
+        assert!(badge.logo_retry.is_none());
     }
 }
 
