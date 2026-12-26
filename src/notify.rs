@@ -536,6 +536,102 @@ unsafe fn taskbar_composite(base: HICON, logo: HICON, label: Option<&str>) -> HI
     icon
 }
 
+// ---------------------------------------------------------------------------
+// 任务栏分组标识
+// ---------------------------------------------------------------------------
+
+// 不设置时系统按程序路径给任务栏按钮分组：开始菜单里指向同一程序的快捷方式会把自己的
+// 静态图标套到整组按钮上，盖掉 TaskbarBadge 合成的动态图标。使用独立标识后，任务栏
+// 始终读取主窗口当前的图标。系统要求不超过 128 个字符且不含空格。
+pub const TASKBAR_APP_ID: &str = "Focus-IM.TaskbarButton";
+
+// propkey.h 里 System.AppUserModel.* 的属性键；windows crate 没有导出这组常量。
+const fn app_user_model_key(pid: u32) -> windows::Win32::Foundation::PROPERTYKEY {
+    windows::Win32::Foundation::PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid,
+    }
+}
+const PKEY_APP_ID: windows::Win32::Foundation::PROPERTYKEY = app_user_model_key(5);
+const PKEY_RELAUNCH_COMMAND: windows::Win32::Foundation::PROPERTYKEY = app_user_model_key(2);
+const PKEY_RELAUNCH_ICON: windows::Win32::Foundation::PROPERTYKEY = app_user_model_key(3);
+
+// 用户把按钮固定到任务栏后，系统用这两项重新启动本程序并显示图标。
+pub fn relaunch_command(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+pub fn relaunch_icon_resource(exe: &Path) -> String {
+    format!("{},0", exe.display())
+}
+
+unsafe fn set_window_property(
+    store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
+    key: &windows::Win32::Foundation::PROPERTYKEY,
+    text: &str,
+) -> windows::core::Result<()> {
+    use std::mem::ManuallyDrop;
+    use std::ptr::copy_nonoverlapping;
+    use windows::Win32::System::Com::StructuredStorage::{
+        PropVariantClear, PROPVARIANT, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    };
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::core::PWSTR;
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SetValue 会复制字符串；这份缓冲区随后由 PropVariantClear 用同一个堆释放。
+    let buffer = windows::Win32::System::Com::CoTaskMemAlloc(size_of::<u16>() * units.len()) as *mut u16;
+    if buffer.is_null() {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
+    }
+    copy_nonoverlapping(units.as_ptr(), buffer, units.len());
+    let mut value = PROPVARIANT::default();
+    value.Anonymous.Anonymous = ManuallyDrop::new(PROPVARIANT_0_0 {
+        vt: VT_LPWSTR,
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: PROPVARIANT_0_0_0 {
+            pwszVal: PWSTR(buffer),
+        },
+    });
+    let result = store.SetValue(key, &value);
+    let _ = PropVariantClear(&mut value);
+    result
+}
+
+#[cfg(test)]
+unsafe fn window_property(
+    store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
+    key: &windows::Win32::Foundation::PROPERTYKEY,
+) -> windows::core::Result<String> {
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    let mut value: PROPVARIANT = store.GetValue(key)?;
+    let text = if value.Anonymous.Anonymous.vt == VT_LPWSTR {
+        value.Anonymous.Anonymous.Anonymous.pwszVal.to_string().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let _ = PropVariantClear(&mut value);
+    Ok(text)
+}
+
+// 设置主窗口的任务栏分组标识，必须在窗口显示之前调用。提供 exe 时一并登记
+// “固定到任务栏”所需的重新启动命令和图标。
+pub unsafe fn set_taskbar_identity(host: HWND, exe: Option<&Path>) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let store: IPropertyStore =
+        SHGetPropertyStoreForWindow(windows::Win32::Foundation::HWND(host))?;
+    set_window_property(&store, &PKEY_APP_ID, TASKBAR_APP_ID)?;
+    if let Some(exe) = exe {
+        set_window_property(&store, &PKEY_RELAUNCH_COMMAND, &relaunch_command(exe))?;
+        set_window_property(&store, &PKEY_RELAUNCH_ICON, &relaunch_icon_resource(exe))?;
+    }
+    store.Commit()
+}
+
 pub struct TaskbarBadge {
     client: Option<(u32, u64)>,
     logo: HICON,
@@ -2028,5 +2124,58 @@ fn qt_tray_rectangle() {
             status == 0,
             inside.is_some()
         );
+    }
+}
+
+#[test]
+fn taskbar_identity_sets_group_id_and_relaunch_info() {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    assert!(TASKBAR_APP_ID.len() <= 128 && !TASKBAR_APP_ID.contains(' '));
+    let exe = Path::new(r"D:\Apps\Focus-IM.exe");
+    assert_eq!(relaunch_command(exe), "\"D:\\Apps\\Focus-IM.exe\"");
+    assert_eq!(relaunch_icon_resource(exe), "D:\\Apps\\Focus-IM.exe,0");
+    unsafe {
+        let module = GetModuleHandleW(null_mut());
+        let name = w!("FocusWindow.TaskbarIdentityTest");
+        assert_ne!(
+            RegisterClassW(&WNDCLASSW {
+                hInstance: module,
+                lpfnWndProc: Some(DefWindowProcW),
+                lpszClassName: name,
+                ..Default::default()
+            }),
+            0
+        );
+        let host = CreateWindowExW(
+            0,
+            name,
+            null(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            64,
+            48,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        assert!(!host.is_null());
+        let read = |key: &PROPERTYKEY| -> String {
+            let store: IPropertyStore =
+                SHGetPropertyStoreForWindow(windows::Win32::Foundation::HWND(host)).unwrap();
+            window_property(&store, key).unwrap()
+        };
+        assert_eq!(read(&PKEY_APP_ID), "");
+        set_taskbar_identity(host, Some(exe)).unwrap();
+        assert_eq!(read(&PKEY_APP_ID), TASKBAR_APP_ID);
+        assert_eq!(read(&PKEY_RELAUNCH_COMMAND), relaunch_command(exe));
+        assert_eq!(read(&PKEY_RELAUNCH_ICON), relaunch_icon_resource(exe));
+        // 不提供 exe 时只更新分组标识，已有的重新启动信息保持不变。
+        set_taskbar_identity(host, None).unwrap();
+        assert_eq!(read(&PKEY_APP_ID), TASKBAR_APP_ID);
+        assert_eq!(read(&PKEY_RELAUNCH_COMMAND), relaunch_command(exe));
+        DestroyWindow(host);
     }
 }

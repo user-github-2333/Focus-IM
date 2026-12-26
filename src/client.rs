@@ -3598,19 +3598,144 @@ unsafe fn variant_i4(val: i32) -> windows::Win32::System::Variant::VARIANT {
     v
 }
 
+// Lanczos-3 低通窗口：放大时覆盖 3 个源像素，缩小时按比例加宽以抑制混叠。
 #[inline]
-fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let v = 0.5
-        * ((2.0 * p1)
-            + (-p0 + p2) * t
-            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-    // 限制在邻域极值外扩极小范围内，保留清晰度同时避免高对比边缘振铃白边。
-    let lo = p1.min(p2) - 4.0;
-    let hi = p1.max(p2) + 4.0;
-    v.clamp(lo, hi).clamp(0.0, 255.0)
+fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-6 {
+        return 1.0;
+    }
+    if ax >= 3.0 {
+        return 0.0;
+    }
+    let px = std::f32::consts::PI * x;
+    3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+}
+
+// 一维重采样权重：每个输出像素中心在源图中的坐标，以及归一化后的卷积核。
+struct ResampleAxis {
+    centers: Vec<f32>,
+    first: Vec<isize>,
+    weights: Vec<Vec<f32>>,
+}
+
+fn resample_axis(dst_len: usize, inset: f32, span: f32) -> ResampleAxis {
+    // 每个输出像素覆盖的源像素数。
+    let scale = (span / dst_len.max(1) as f32).max(f32::EPSILON);
+    let radius = 3.0 * scale.max(1.0);
+    let mut centers = Vec::with_capacity(dst_len);
+    let mut first = Vec::with_capacity(dst_len);
+    let mut weights = Vec::with_capacity(dst_len);
+    for i in 0..dst_len {
+        // 以像素中心对齐，避免半像素偏移。
+        let center = inset + (i as f32 + 0.5) * scale - 0.5;
+        let start = (center - radius).floor() as isize + 1;
+        let end = (center + radius).floor() as isize;
+        let mut taps = Vec::with_capacity((end - start + 1).max(1) as usize);
+        let mut sum = 0.0;
+        for source in start..=end {
+            let weight = lanczos3((center - source as f32) / scale) / scale;
+            taps.push(weight);
+            sum += weight;
+        }
+        for weight in &mut taps {
+            *weight /= sum;
+        }
+        centers.push(center);
+        first.push(start);
+        weights.push(taps);
+    }
+    ResampleAxis {
+        centers,
+        first,
+        weights,
+    }
+}
+
+// 把方形头像重采样到 dim×dim 并做轻度锐化。只处理不透明颜色，圆形蒙版由调用方最后套上。
+fn resample_avatar(src: &[u8], src_w: usize, dim: usize, inset: f32, span: f32) -> Vec<f32> {
+    let axis = resample_axis(dim, inset, span);
+    let clamp = |index: isize| index.clamp(0, src_w as isize - 1) as usize;
+    // 插值结果允许的过冲：限制在紧邻源像素的取值范围附近，避免高对比边缘出现振铃白边。
+    let overshoot = 3.0;
+    // 横向：源图逐行卷积到中间图。
+    let mut mid = vec![0.0f32; src_w * dim * 3];
+    for y in 0..src_w {
+        for x in 0..dim {
+            let near = clamp(axis.centers[x].floor() as isize);
+            let next = clamp(near as isize + 1);
+            for channel in 0..3 {
+                let mut sum = 0.0;
+                for (offset, weight) in axis.weights[x].iter().enumerate() {
+                    let index = clamp(axis.first[x] + offset as isize);
+                    sum += weight * src[(y * src_w + index) * 4 + channel] as f32;
+                }
+                let a = src[(y * src_w + near) * 4 + channel] as f32;
+                let b = src[(y * src_w + next) * 4 + channel] as f32;
+                mid[(y * dim + x) * 3 + channel] = sum.clamp(a.min(b) - overshoot, a.max(b) + overshoot);
+            }
+        }
+    }
+    // 纵向：中间图逐列卷积到输出图。
+    let mut out = vec![0.0f32; dim * dim * 3];
+    for y in 0..dim {
+        let near = clamp(axis.centers[y].floor() as isize);
+        let next = clamp(near as isize + 1);
+        for x in 0..dim {
+            for channel in 0..3 {
+                let mut sum = 0.0;
+                for (offset, weight) in axis.weights[y].iter().enumerate() {
+                    let index = clamp(axis.first[y] + offset as isize);
+                    sum += weight * mid[(index * dim + x) * 3 + channel];
+                }
+                let a = mid[(near * dim + x) * 3 + channel];
+                let b = mid[(next * dim + x) * 3 + channel];
+                out[(y * dim + x) * 3 + channel] = sum.clamp(a.min(b) - overshoot, a.max(b) + overshoot);
+            }
+        }
+    }
+    sharpen_avatar(out, dim)
+}
+
+// 轻度锐化，补偿小图放大后损失的高频。结果限制在周围 3×3 像素的取值范围附近，不产生白边。
+fn sharpen_avatar(image: Vec<f32>, dim: usize) -> Vec<f32> {
+    let at = |x: isize, y: isize, channel: usize| {
+        image[(y.clamp(0, dim as isize - 1) as usize * dim
+            + x.clamp(0, dim as isize - 1) as usize)
+            * 3
+            + channel]
+    };
+    let mut out = image.clone();
+    for y in 0..dim as isize {
+        for x in 0..dim as isize {
+            for channel in 0..3 {
+                let value = at(x, y, channel);
+                // 3×3 二项式低通。
+                let blur = (4.0 * value
+                    + 2.0 * (at(x - 1, y, channel)
+                        + at(x + 1, y, channel)
+                        + at(x, y - 1, channel)
+                        + at(x, y + 1, channel))
+                    + at(x - 1, y - 1, channel)
+                    + at(x + 1, y - 1, channel)
+                    + at(x - 1, y + 1, channel)
+                    + at(x + 1, y + 1, channel))
+                    / 16.0;
+                let (mut low, mut high) = (value, value);
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let neighbor = at(x + dx, y + dy, channel);
+                        low = low.min(neighbor);
+                        high = high.max(neighbor);
+                    }
+                }
+                out[(y as usize * dim + x as usize) * 3 + channel] = (value + 0.35 * (value - blur))
+                    .clamp(0.0, 255.0)
+                    .clamp(low - 6.0, high + 6.0);
+            }
+        }
+    }
+    out
 }
 
 // 仅保留头像内的原始像素，绘制时直接采样到当前 DPI 的物理尺寸。
@@ -3733,15 +3858,20 @@ impl Avatar {
         total == 0 || colorful * 20 <= total
     }
 
+    // 渲染成 dim×dim 的预乘圆形头像。源图很小（QQ 顶栏只有 24–30 像素），放大时用
+    // Lanczos-3 重采样并轻度锐化，边缘保持清晰且不出现振铃白边。
     pub fn circle(&self, dim: usize) -> Vec<u8> {
+        let mut out = vec![0u8; dim * dim * 4];
         let src_w = self.side;
-        let src = &self.pixels;
+        if src_w == 0 || self.pixels.len() < src_w * src_w * 4 {
+            return out;
+        }
         let side = src_w as f32 * 0.96;
         let inset = (src_w as f32 - side) * 0.5;
         let center = dim as f32 * 0.5;
         let radius = center - 0.5;
-        let mut out = vec![0u8; dim * dim * 4];
-        let last = src_w as isize - 1;
+        // 先在不透明的方形上完成重采样与锐化，最后再套圆形蒙版，边缘不会混入透明像素。
+        let sharp = resample_avatar(&self.pixels, src_w, dim, inset, side);
         for y in 0..dim {
             for x in 0..dim {
                 let dist = (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center);
@@ -3749,32 +3879,11 @@ impl Avatar {
                 if mask <= 0.0 {
                     continue;
                 }
-                // 以像素中心对齐重采样，避免 0.5px 偏移
-                let sx = inset + (x as f32 + 0.5) * side / dim as f32 - 0.5;
-                let sy = inset + (y as f32 + 0.5) * side / dim as f32 - 0.5;
-                let ix = sx.floor() as isize;
-                let iy = sy.floor() as isize;
-                let tx = sx - ix as f32;
-                let ty = sy - iy as f32;
-                let mut rgb = [0.0f32; 3];
-                for ch_i in 0..3 {
-                    let mut rows = [0.0f32; 4];
-                    for dy in -1..=2 {
-                        let yy = (iy + dy).clamp(0, last) as usize;
-                        let mut cols = [0.0f32; 4];
-                        for dx in -1..=2 {
-                            let xx = (ix + dx).clamp(0, last) as usize;
-                            cols[(dx + 1) as usize] = src[(yy * src_w + xx) * 4 + ch_i] as f32;
-                        }
-                        rows[(dy + 1) as usize] = catmull_rom(cols[0], cols[1], cols[2], cols[3], tx);
-                    }
-                    rgb[ch_i] = catmull_rom(rows[0], rows[1], rows[2], rows[3], ty);
-                }
-                let dst = (y * dim + x) * 4;
-                out[dst] = (rgb[0] * mask).round().clamp(0.0, 255.0) as u8;
-                out[dst + 1] = (rgb[1] * mask).round().clamp(0.0, 255.0) as u8;
-                out[dst + 2] = (rgb[2] * mask).round().clamp(0.0, 255.0) as u8;
-                out[dst + 3] = (mask * 255.0).round().clamp(0.0, 255.0) as u8;
+                let (source, destination) = ((y * dim + x) * 3, (y * dim + x) * 4);
+                out[destination] = (sharp[source] * mask).round().clamp(0.0, 255.0) as u8;
+                out[destination + 1] = (sharp[source + 1] * mask).round().clamp(0.0, 255.0) as u8;
+                out[destination + 2] = (sharp[source + 2] * mask).round().clamp(0.0, 255.0) as u8;
+                out[destination + 3] = (mask * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
         out
@@ -6277,6 +6386,58 @@ fn avatar_circle_extraction_fills_wechat_and_excludes_qq_status() {
         .filter(|px| px[3] > 200 && px[1] > 200 && px[0] < 80 && px[2] < 80)
         .count();
     assert_eq!(green24, 0, "qq 24x24 status dot leaked into avatar");
+}
+
+#[test]
+fn avatar_upscale_keeps_edges_sharp_without_halos() {
+    // QQ 顶栏头像只有 24 像素。把左暗右亮的阶跃图放大到 62 像素：
+    // 边缘要陡峭，两侧不能出现明显的振铃或锐化白边。
+    let side = 24;
+    let mut pixels = Vec::with_capacity(side * side * 4);
+    for _y in 0..side {
+        for x in 0..side {
+            let value = if x < side / 2 { 40u8 } else { 220u8 };
+            pixels.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    let out = Avatar { side, pixels }.circle(62);
+    let row = |x: usize| out[(31 * 62 + x) * 4] as i32;
+    let opaque = |x: usize| out[(31 * 62 + x) * 4 + 3] == 255;
+    let values: Vec<i32> = (0..62).filter(|&x| opaque(x)).map(row).collect();
+    // 远离边缘的平坦区域保持原值。
+    assert_eq!((row(25), row(37)), (40, 220));
+    // 过冲有上限：暗侧不低于 28，亮侧不高于 232。
+    assert!(values.iter().min().copied().unwrap() >= 28, "{values:?}");
+    assert!(values.iter().max().copied().unwrap() <= 232, "{values:?}");
+    // 过渡只占约一个像素。
+    let edge = (1..61).find(|&x| row(x) > 128).unwrap();
+    assert!(row(edge - 1) <= 60, "{values:?}");
+    assert!(row(edge + 1) >= 200, "{values:?}");
+}
+
+#[test]
+fn avatar_resample_preserves_flat_areas_and_handles_downscale() {
+    // 纯色放大后仍是同一颜色：锐化不改变平坦区域。
+    let side = 30;
+    let pixels = vec![90u8, 160, 200, 255].repeat(side * side);
+    let out = Avatar { side, pixels }.circle(62);
+    for (i, px) in out.chunks_exact(4).enumerate() {
+        if px[3] == 255 {
+            assert_eq!(&px[..3], &[90, 160, 200], "pixel {i}");
+        }
+    }
+    // 缩小路径：输出尺寸正确，圆心完全不透明。
+    let side = 64;
+    let pixels: Vec<u8> = (0..side * side)
+        .flat_map(|i| {
+            let value = (i % 256) as u8;
+            [value, value, value, 255]
+        })
+        .collect();
+    let out = Avatar { side, pixels }.circle(40);
+    assert_eq!(out.len(), 40 * 40 * 4);
+    assert_eq!(out[(20 * 40 + 20) * 4 + 3], 255);
+    assert!(out[3] == 0 && out[0] == 0, "corner stays transparent");
 }
 
 #[test]

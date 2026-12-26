@@ -6338,6 +6338,9 @@ unsafe fn run() {
     }
     // 仅禁用无文本输入的宿主自身的 IME，保留弹窗、输入框和外部客户端各自的输入上下文。
     ImmAssociateContextEx(host, null_mut(), 0);
+    // 任务栏按分组标识决定按钮图标，必须在窗口显示之前设置：否则按钮会按程序路径与开始
+    // 菜单里的快捷方式并成一组，显示成快捷方式的静态图标，而不是程序合成的动态图标。
+    let _ = notify::set_taskbar_identity(host, std::env::current_exe().ok().as_deref());
     // 窗口创建后才有目标屏幕的实际缩放，重新校验保存的尺寸并触发无标题栏框架重算。
     let (x, y, width, height) = initial_bounds(&settings, GetDpiForWindow(host).max(96) as i32);
     SetWindowPos(
