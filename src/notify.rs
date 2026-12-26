@@ -619,12 +619,21 @@ unsafe fn window_property(
 // 设置主窗口的任务栏分组标识，必须在窗口显示之前调用。提供 exe 时一并登记
 // “固定到任务栏”所需的重新启动命令和图标。
 pub unsafe fn set_taskbar_identity(host: HWND, exe: Option<&Path>) -> windows::core::Result<()> {
+    set_taskbar_group(host, TASKBAR_APP_ID, exe)
+}
+
+// 同上，但由调用方指定分组标识（不超过 128 个字符，不含空格）。
+pub unsafe fn set_taskbar_group(
+    host: HWND,
+    app_id: &str,
+    exe: Option<&Path>,
+) -> windows::core::Result<()> {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let store: IPropertyStore =
         SHGetPropertyStoreForWindow(windows::Win32::Foundation::HWND(host))?;
-    set_window_property(&store, &PKEY_APP_ID, TASKBAR_APP_ID)?;
+    set_window_property(&store, &PKEY_APP_ID, app_id)?;
     if let Some(exe) = exe {
         set_window_property(&store, &PKEY_RELAUNCH_COMMAND, &relaunch_command(exe))?;
         set_window_property(&store, &PKEY_RELAUNCH_ICON, &relaunch_icon_resource(exe))?;
