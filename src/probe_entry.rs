@@ -26,9 +26,10 @@ fn main() {
         };
         if RegisterClassW(&wc) == 0 { return; }
         let create = |name| CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, name,
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, -8192, -8192, 480, 120, null_mut(), null_mut(), module, null());
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 180, 155, 480, 120, null_mut(), null_mut(), module, null());
         let host = create(w!("BadgeLab"));
         if host.is_null() { return; }
+        SetWindowPos(host, null_mut(), 180, 155, 480, 120, SWP_FRAMECHANGED | SWP_NOACTIVATE);
         let ready = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
         let mut group: HWND = null_mut();
         let mut count = 0;
@@ -84,6 +85,7 @@ fn main() {
             let brush=CreateSolidBrush(0x00E4BE31);
             FillRect(dc,&RECT{left:0,top:0,right:480,bottom:80},brush);
             DeleteObject(brush);
+            ReleaseDC(host,dc);
             let pending = msg.message == WM_APP+315;
             if pending {
                 let title = wide(&format!("BadgeLab - {count}"));
@@ -92,7 +94,9 @@ fn main() {
             new.set_client(target);
             if force { new.reapply(host,count); } else { new.sync(host,count); }
             if style != GetWindowLongW(host,GWL_STYLE) { std::process::exit(8); }
-            if visible && (pending || force) {
+            if visible && (pending || force) && !target.is_none() {
+                let dc=GetWindowDC(host);
+                if dc.is_null() { std::process::exit(11); }
                 let mut changed=0;
                 for y in 4..36 {
                     for x in (12..468).step_by(6) {
@@ -108,8 +112,8 @@ fn main() {
                     SetPropW(host,w!("FrameErrors"),(n+1) as _);
                     SetPropW(host,w!("FramePixels"),changed as usize as _);
                 }
+                ReleaseDC(host,dc);
             }
-            ReleaseDC(host,dc);
         }
         if !group.is_null() { DestroyWindow(group); }
         DestroyWindow(host);
